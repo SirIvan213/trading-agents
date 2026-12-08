@@ -2,14 +2,26 @@
 
 A multi-agent intraday trading research system. LLM agents analyze a stock,
 debate it, and propose BUY or PASS (long only). Deterministic code sizes the order,
-checks it against hard risk limits, and asks a human before anything reaches a
-**paper** trading account.
+checks it against hard risk limits, and gets approval before anything reaches a
+**paper** trading account: from a human, or, on paper only, from `auto_paper` (rule 1).
 
 ## Non-negotiable rules
 
 1. **Paper trading only.** `config/limits.json` ships with `"paper": true`. Never
    change the default, never add a code path that trades live without an
    explicit `--live` flag AND `paper: false` in config.
+
+   **`auto_paper` is paper only.** `approval_mode: "auto_paper"` in
+   `config/limits.json` lets `run_day` answer its own order tickets, and only
+   `run_day`; every other caller asks a human. It is valid only with `paper: true` and
+   never runs with a live flag; `run_day` refuses to start otherwise. It changes only
+   who answers: it never bypasses the re-check after the answer, `risk_check` (with
+   the kill switch), `check_before_send`, the limits, the daily caps, the reconciler
+   or the flat-by. Every auto approval is printed, journaled with its ticket, and
+   recorded as `approved_by: "auto_paper"`. `"trading_enabled": false` stops it from
+   the next ticket. Changing the default from `"manual"`, or making it work with live
+   trading, needs Ivan's explicit approval.
+
 2. **Agents never do arithmetic that decides money.** Position size, stops,
    targets and risk verdicts come from functions in `tools/`, never from an LLM.
    Orders are built only through `pipeline/orders.py` from tool-produced
