@@ -35,22 +35,42 @@ from pipeline.ledger import PlanLedger
 from pipeline.market import NY
 from pipeline.orders import build_order, select_plan
 from tools.broker import BrokerError, bracket_request
+from tools.feed import sip_refusal
 from tools.market_calendar import CalendarError, day_times
 from tools.risk_check import check_order
 
 Clock = Callable[[], datetime]
 Ask = Callable[[str], str]
 # Live quote source (#68): symbol -> Alpaca latestQuote {"ap", "bp", "t"} or None. Injected like
-# the clock, read in propose() and again in the approval re-check.
+# the clock, read in propose() and again in the approval re-check. A source may name its
+# market-data feed in a `feed` attribute (#271, FeedQuotes); the proposal records it.
 Quotes = Callable[[str], object]
 
 
+class FeedQuotes:
+    """A Quotes source that names the market-data feed its quotes come from (#271)."""
+
+    def __init__(self, read: Callable[[str], object], feed: str | None) -> None:
+        self._read = read
+        self.feed = feed
+
+    def __call__(self, symbol: str) -> object:
+        return self._read(symbol)
+
+
+def quote_feed(quotes: object) -> str | None:
+    """The feed a Quotes source names (FeedQuotes), or None when it names none."""
+    feed = getattr(quotes, "feed", None)
+    return feed if isinstance(feed, str) else None
+
+
 def quotes_from(data: object) -> Quotes:
-    """A Quotes source reading `data.snapshots([symbol])[symbol]["latestQuote"]`."""
+    """A Quotes source reading `data.snapshots([symbol])[symbol]["latestQuote"]`, on the feed
+    `data` reads (pipeline.data.LiveData.feed, from limits.market_data_feed, #271)."""
     def read(symbol: str) -> object:
         snap = data.snapshots([symbol]).get(symbol)  # type: ignore[attr-defined]
         return snap.get("latestQuote") if isinstance(snap, dict) else None
-    return read
+    return FeedQuotes(read, quote_feed(data))
 
 
 def wall_clock() -> datetime:
@@ -78,6 +98,7 @@ class Proposal:
     checked_at: str
     expires_at: str | None = None  # plan as_of + limits.max_plan_age_s (New York time)
     gate: dict | None = None  # event-gate result (#112): status CLEAR / EVENT / UNKNOWN
+    feed: str | None = None  # the live quote's market-data feed (#271), None when unnamed
 
     @property
     def order(self) -> dict | None:
@@ -151,13 +172,14 @@ def propose(
     now = clock()
     run_id = ledger.run_id if isinstance(ledger, PlanLedger) else ""
     checked_at = _checked_at(now)
+    feed = quote_feed(quotes)
 
     def refuse(
         stage: str, reason: str, plan: ExitPlanRecord | None = None,
         sized: dict | None = None, verdict: dict | None = None, gate: dict | None = None,
     ) -> Proposal:
         return Proposal(False, stage, reason, run_id, plan_id, plan, sized, verdict,
-                        checked_at, gate=gate)
+                        checked_at, gate=gate, feed=feed)
 
     if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
         return refuse("plan", "clock must be timezone-aware")
@@ -178,7 +200,10 @@ def propose(
     try:
         quote = quotes(plan.symbol)
     except Exception as exc:  # noqa: BLE001 - a data error must never raise out of propose
-        return refuse("quote", f"live quote unavailable ({type(exc).__name__})", plan)
+        # #271: a refused SIP request says the subscription may have lapsed (never a fallback)
+        lapse = sip_refusal(exc, feed)
+        return refuse("quote", f"live quote unavailable ({type(exc).__name__})"
+                      + (f": {lapse}" if lapse else ""), plan)
     sized = build_order(plan, limits, now, quote)
     if sized.get("ok") is not True:
         return refuse("size", str(sized.get("reason", "order could not be built")), plan, sized)
@@ -212,7 +237,7 @@ def propose(
         return refuse("risk", "; ".join(verdict.get("reasons", [])) or "blocked",
                       plan, sized, verdict, gate)
     return Proposal(True, None, None, run_id, plan_id, plan, sized, verdict, checked_at,
-                    _expires_at(plan, limits.max_plan_age_s), gate)
+                    _expires_at(plan, limits.max_plan_age_s), gate, feed)
 
 
 def limit_price(p: Proposal) -> str | None:
@@ -285,6 +310,7 @@ def _entry(p: Proposal, status: str, reason: str | None, **extra: object) -> dic
         "max_loss": (p.sized or {}).get("max_loss") if p.ok else None,
         "decided_by": (p.sized or {}).get("decided_by") if p.ok else None,
         "quote": (p.sized or {}).get("quote") if p.ok else None,
+        "feed": p.feed,  # #271: the market-data feed the live quote came from
         # #112: the gate's status and reason, so EVENT and UNKNOWN blocks stay distinct facts
         "gate": ({"status": p.gate.get("status"), "reason": p.gate.get("reason")}
                  if isinstance(p.gate, dict) else None),
@@ -356,9 +382,10 @@ def _prefetched_sources(
         end = _window_end(now, load_checked_limits()) if events is not None else None
     except Exception as exc:  # noqa: BLE001 - propose refuses the clock or limits itself
         failed = _raiser(exc)
-        return (failed if quotes is not None else None,  # type: ignore[return-value]
-                failed if events is not None else None)
-    q = _prefetch(quotes, symbol) if quotes is not None else None
+        return (FeedQuotes(failed, quote_feed(quotes)) if quotes is not None else None,
+                failed if events is not None else None)  # type: ignore[return-value]
+    q = (FeedQuotes(_prefetch(quotes, symbol), quote_feed(quotes))  # keeps the feed (#271)
+         if quotes is not None else None)
     e = _prefetch(events, symbol, now, end) if events is not None else None
     return q, e  # type: ignore[return-value]
 

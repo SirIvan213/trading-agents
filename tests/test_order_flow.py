@@ -623,7 +623,7 @@ def test_approved_entry_has_exactly_these_keys(ledger, journal):
     _, e = approved(ledger, journal)
     assert set(e) == {"status", "reason", "run_id", "plan_id", "symbol", "order", "max_loss",
                       "decided_by", "quote", "verdict", "checked_at", "approved_at",
-                      "plan_age_s", "gate", "client_order_id", "expires_at"}
+                      "plan_age_s", "gate", "client_order_id", "expires_at", "feed"}
 
 
 def test_approved_entry_carries_the_deterministic_client_order_id(ledger, journal):
@@ -766,7 +766,7 @@ def test_extra_arguments_are_a_type_error(ledger, journal, extra):
 def test_proposal_and_outcome_fields_pinned():
     assert [f.name for f in dataclasses.fields(Proposal)] == [
         "ok", "stage", "reason", "run_id", "plan_id", "plan", "sized", "verdict", "checked_at",
-        "expires_at", "gate"]
+        "expires_at", "gate", "feed"]
     assert [f.name for f in dataclasses.fields(of.Outcome)] == [
         "status", "reason", "proposal", "recheck", "approved_at", "plan_age_s"]
 

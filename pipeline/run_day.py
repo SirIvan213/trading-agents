@@ -90,6 +90,7 @@ from pipeline.reconcile import Reconciler
 from pipeline.terminal import WatchedTerminal
 from tools.atomic_write import atomic_write_text
 from tools.broker import ACTION_LOCK, BrokerError
+from tools.feed import SIP_LAPSE_HINT, sip_refusal
 from tools.market_calendar import (
     CalendarError,
     closed_reason,
@@ -97,7 +98,7 @@ from tools.market_calendar import (
     day_times,
     session_hours,
 )
-from tools.scan import ScanCriteria
+from tools.scan import ScanCriteria, rejected_by_reason
 
 OK = 0
 REFUSED = 2
@@ -163,6 +164,20 @@ class Day:
     pass_started_at: datetime | None = None  # a reconcile pass is under way since then
     limits: Any | None = None  # the checked limits (the flat-by guard on sends, #135)
     closed_out: bool = False  # the reconciler's final pass ran and what is open was checked
+    feed_alerted: bool = False  # a refused-SIP alert was raised today (#271): once per run
+
+    @property
+    def feed(self) -> str | None:
+        """The market-data feed the day's data reads (#271; pipeline.data.LiveData.feed)."""
+        feed = getattr(self.data, "feed", None)
+        return feed if isinstance(feed, str) else None
+
+    def feed_alert(self, message: str, **fields: Any) -> None:
+        """The refused-SIP alert (#271), once per run; later refusals are journaled by their
+        own entries (the scan's reason, the order's no_order) without a second bell."""
+        if not self.feed_alerted:
+            self.feed_alerted = True
+            self.alert(message, feed=self.feed, **fields)
 
     @property
     def heartbeat_path(self) -> Path:
@@ -236,7 +251,14 @@ def scan_universe(day: Day, limits: Any) -> dict:
     try:
         snaps = day.data.snapshots(syms)
     except Exception as exc:  # noqa: BLE001 - a data error is an empty scan, never a crash
-        day.note("run_day_scan", ok=False, reason=f"snapshots failed ({type(exc).__name__})")
+        # #271: a refused SIP request alerts (the subscription may have lapsed); the scan is
+        # empty and no other feed is tried
+        lapse = sip_refusal(exc, day.feed)
+        day.note("run_day_scan", ok=False, feed=day.feed,
+                 reason=f"snapshots failed ({type(exc).__name__})"
+                 + (f": {SIP_LAPSE_HINT}" if lapse else ""))
+        if lapse:
+            day.feed_alert(lapse)
         return {"candidates": [], "rejected": []}
     listings, reporting = {}, {}
     listing_down = sec_down = False  # after one failed request, ask no more this scan
@@ -264,8 +286,11 @@ def scan_universe(day: Day, limits: Any) -> dict:
                 day.reporting[s] = reporting[s]
     out = run_scan(snaps, ScanCriteria(), limits, now, listings=listings,
                    reporting=reporting)
-    day.note("run_day_scan", ok=True, candidates=[c["symbol"] for c in out["candidates"]],
-             rejected=len(out["rejected"]))
+    # #212: bounded per-criterion counts (fixed keys, no reason text), so a quiet day explains
+    # itself; #271: the feed the snapshots came from
+    day.note("run_day_scan", ok=True, feed=day.feed,
+             candidates=[c["symbol"] for c in out["candidates"]],
+             rejected=len(out["rejected"]), **rejected_by_reason(out["rejected"]))
     return out
 
 
@@ -326,6 +351,8 @@ def decide_one(day: Day, symbol: str, limits: Any) -> str | None:
     if getattr(result, "record_error", None):
         day.alert(f"{symbol}: {result.record_error}", symbol=symbol)
     outcome = getattr(result, "outcome", None)
+    if outcome is not None and SIP_LAPSE_HINT in str(getattr(outcome, "reason", None) or ""):
+        day.feed_alert(f"{symbol}: no order: {outcome.reason}", symbol=symbol)  # #271
     if outcome is not None:
         day.write(f"{symbol}: {outcome.status}" + (f" ({outcome.reason})"
                                                    if outcome.reason else ""))
@@ -694,7 +721,7 @@ def _locked_day(day: Day, limits: Any, now: datetime, today: date) -> int:
         # later read as a fresh day.
         day.journal.append({"status": "run_day_start", "day": today.isoformat(),
                             "at": day.clock().astimezone(NY).isoformat(), "pid": os.getpid(),
-                            "caps": vars(day.config.caps),
+                            "caps": vars(day.config.caps), "feed": day.feed,
                             "universe": list(day.config.universe)})
     except JournalError as exc:
         day.write(f"\aALERT: refused: the run_day_start entry could not be journaled: {exc}")
@@ -940,7 +967,11 @@ def main(argv: list[str] | None = None, *, clock: Callable[[], datetime] = wall_
     if not args.scheduled:
         print(_plan(config, clock()))
         return NOT_SCHEDULED
-    day = (build or _build_live)(config, clock=clock, send=args.send)
+    try:
+        day = (build or _build_live)(config, clock=clock, send=args.send)
+    except ValueError as exc:  # an invalid limits config (the market-data feed, #271)
+        print(f"refused: {exc}", file=sys.stderr)
+        return REFUSED
     return run_day(day)
 
 
@@ -953,6 +984,8 @@ def _build_live(config: RunDayConfig, *, clock: Callable[[], datetime], send: bo
     if (ROOT / ".env").is_file():
         load_dotenv(ROOT / ".env")  # keys only from the environment / .env, never logged
     today = clock().astimezone(NY).date()
+    # #271: the market-data feed from the checked limits (ValueError: main refuses)
+    feed = load_checked_limits().market_data_feed
     budget = DailyBudget(config.caps, today, STATE_DIR)
     from agents.llm import make_client
     client = MeteredClient(make_client(max_retries=0), budget)
@@ -962,7 +995,7 @@ def _build_live(config: RunDayConfig, *, clock: Callable[[], datetime], send: bo
         broker = AlpacaPaperBroker(load_checked_limits())
         reconcile_broker = AlpacaPaperBroker(load_checked_limits())  # its own client
     # ONE budget (S5): the metered client, the metered data and the day's loop share it
-    return Day(config=config, data=metered_live_data(budget), clients=client,
+    return Day(config=config, data=metered_live_data(budget, feed=feed), clients=client,
                journal=Journal(), clock=clock, sleep=time.sleep, terminal=WatchedTerminal(),
                state_dir=STATE_DIR, broker=broker, budget=budget,
                reconcile_broker=reconcile_broker)
