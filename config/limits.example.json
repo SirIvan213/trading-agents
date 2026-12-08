@@ -23,5 +23,6 @@
   "entry_window": ["09:45", "15:30"],
   "flat_by": "15:55",
   "market_data_feed": "sip",
+  "approval_mode": "manual",
   "blocked_symbols": []
 }

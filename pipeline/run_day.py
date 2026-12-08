@@ -83,13 +83,14 @@ from pipeline.events import listing_input, reporting_check
 from pipeline.filelock import LockTimeout, exclusive_file_lock
 from pipeline.flatten import flat_by_reached, still_open
 from pipeline.market import NY, run_scan
-from pipeline.order_flow import wall_clock
+from pipeline.order_flow import AutoPaperApprover, auto_paper_refusal, wall_clock
 from pipeline.reconcile import POLL_S as RECONCILE_POLL_S
 from pipeline.reconcile import STALE_S as RECONCILE_STALE_S
 from pipeline.reconcile import Reconciler
 from pipeline.terminal import WatchedTerminal
 from tools.atomic_write import atomic_write_text
 from tools.broker import ACTION_LOCK, BrokerError
+from tools.config import AUTO_PAPER_APPROVAL
 from tools.feed import SIP_LAPSE_HINT, sip_refusal
 from tools.market_calendar import (
     CalendarError,
@@ -165,6 +166,9 @@ class Day:
     limits: Any | None = None  # the checked limits (the flat-by guard on sends, #135)
     closed_out: bool = False  # the reconciler's final pass ran and what is open was checked
     feed_alerted: bool = False  # a refused-SIP alert was raised today (#271): once per run
+    # A live path was requested (#285). run_day has no --live today (argparse refuses one);
+    # any future live flag must set this, and approval_mode auto_paper refuses to start with it.
+    live: bool = False
 
     @property
     def feed(self) -> str | None:
@@ -317,6 +321,11 @@ def decide_one(day: Day, symbol: str, limits: Any) -> str | None:
     # ticket's deadline counts from there, never later than the plan's expiry.
     due = {"at": start + age}
     ask = day.terminal.asker(lambda: due["at"], day.clock)
+    # #285: auto_paper only when this run STARTED in it (run_day checked paper and no live
+    # flag); approve() reads the limits again at every ticket, so switching back to manual
+    # takes effect at the next ticket, and switching to auto_paper at the next start.
+    approver = (AutoPaperApprover(day.write) if limits.approval_mode == AUTO_PAPER_APPROVAL
+                else None)
     budget = day.budget
     day.terminal.last_timed_out = False  # S4: never carried over from the last decision
 
@@ -330,7 +339,7 @@ def decide_one(day: Day, symbol: str, limits: Any) -> str | None:
         result = run_decision(symbol, data=day.data, clients=day.clients, journal=day.journal,
                               clock=day.clock, ask=ask,
                               broker=GuardedBroker(day) if day.broker is not None else None,
-                              before_analysts=count_it)
+                              before_analysts=count_it, approver=approver)
     except SymbolSkipped as exc:  # #170: not a decision, nothing counted, not retried today
         day.skipped.add(symbol)
         day.write(f"{symbol} skipped: {exc.reason}")
@@ -682,6 +691,13 @@ def run_day(day: Day, *, limits: Any | None = None) -> int:
     if limits.paper is not True:
         day.write("refused: paper must be true (CLAUDE.md rule 6)")
         return REFUSED
+    if limits.approval_mode == AUTO_PAPER_APPROVAL:  # #285: paper only, never with live
+        why = auto_paper_refusal(limits, live=day.live)
+        if why is not None:
+            day.write(f"refused: {why}")
+            return REFUSED
+        day.write("approval_mode auto_paper: tickets are answered yes without a human, on the "
+                  "Alpaca PAPER account only. To stop new entries: trading_enabled false.")
     day.limits = limits
     now = day.clock()
     today = now.astimezone(NY).date()
@@ -724,6 +740,7 @@ def _locked_day(day: Day, limits: Any, now: datetime, today: date) -> int:
         day.journal.append({"status": "run_day_start", "day": today.isoformat(),
                             "at": day.clock().astimezone(NY).isoformat(), "pid": os.getpid(),
                             "caps": vars(day.config.caps), "feed": day.feed,
+                            "approval_mode": limits.approval_mode,
                             "universe": list(day.config.universe)})
     except JournalError as exc:
         day.write(f"\aALERT: refused: the run_day_start entry could not be journaled: {exc}")

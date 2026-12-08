@@ -1254,12 +1254,15 @@ def test_decide_passes_only_plan_id_to_propose_and_approve():
     # approve(<the Proposal>, ledger, journal=..., ask=..., clock=...)
     assert len(ap.args) == 2 and getattr(ap.args[1], "id", None) == "ledger"
     # `sends` (Phase 5 PR 3) is `broker is not None`: it only changes the ticket's words
-    assert sorted(k.arg for k in ap.keywords) == ["ask", "clock", "events", "journal", "quotes",
-                                                  "sends"]
+    assert sorted(k.arg for k in ap.keywords) == ["approver", "ask", "clock", "events",
+                                                  "journal", "quotes", "sends"]
     assert _names_in(ap) <= {"approve", "result", "proposal", "ledger", "journal", "ask", "clock",
-                             "quotes", "events", "broker"}
+                             "quotes", "events", "broker", "approver"}
     sends = next(k.value for k in ap.keywords if k.arg == "sends")
     assert ast.unparse(sends) == "broker is not None"
+    # `approver` (#285) is run_decision's own parameter, passed through untouched
+    approver = next(k.value for k in ap.keywords if k.arg == "approver")
+    assert ast.unparse(approver) == "approver"
 
     # send_approved(result.outcome, journal=..., broker=..., clock=...): only the approval
     # Outcome crosses to the sender, never anything the model produced

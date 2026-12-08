@@ -76,9 +76,11 @@ def test_any_other_feed_makes_the_limits_invalid(bad):
         limits_with(market_data_feed=bad)
 
 
-def test_the_feed_is_the_last_limits_field():
-    # a new field at the end keeps every positional Limits(...) in tests valid
-    assert [f.name for f in dataclasses.fields(type(LIMITS))][-1] == "market_data_feed"
+def test_the_feed_is_among_the_last_limits_fields():
+    # new fields at the end keep every positional Limits(...) in tests valid; approval_mode
+    # (#285) came after the feed
+    assert [f.name for f in dataclasses.fields(type(LIMITS))][-2:] == ["market_data_feed",
+                                                                       "approval_mode"]
 
 
 # ======================= #21: the fetchers accept only known feeds =======================

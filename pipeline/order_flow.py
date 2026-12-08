@@ -16,6 +16,9 @@ Flow:
      deterministic client_order_id (journal/orders.py). The live quote and the event gate
      are fetched BEFORE the journal lock is taken (#148); their freshness is re-checked
      inside it (build_order, check_order).
+     In approval_mode auto_paper (#285) run_day passes an AutoPaperApprover: on the PAPER
+     account only, the ticket is printed and journaled and answered "yes" without a human
+     (approved_by "auto_paper"). Everything after the answer is the same.
   4. Sending is pipeline/send.py (Phase 5 PR 3): only when the caller passes a broker, and
      then the ticket says the approved order is sent to the Alpaca PAPER account.
 """
@@ -35,6 +38,7 @@ from pipeline.ledger import PlanLedger
 from pipeline.market import NY
 from pipeline.orders import build_order, select_plan
 from tools.broker import BrokerError, bracket_request
+from tools.config import AUTO_PAPER_APPROVAL, MANUAL_APPROVAL
 from tools.feed import SIP_LAPSE_HINT, sip_refusal
 from tools.market_calendar import CalendarError, day_times
 from tools.risk_check import check_order
@@ -71,6 +75,44 @@ def quotes_from(data: object) -> Quotes:
         snap = data.snapshots([symbol]).get(symbol)  # type: ignore[attr-defined]
         return snap.get("latestQuote") if isinstance(snap, dict) else None
     return FeedQuotes(read, quote_feed(data))
+
+
+# approved_by on an approved entry (#285): a human typed yes, or auto_paper answered.
+HUMAN_APPROVER = "ivan"
+AUTO_YES_LINE = "auto_paper: yes (no human asked; Alpaca PAPER account only)"
+
+
+def auto_paper_refusal(limits: object, *, live: bool = False) -> str | None:
+    """Why approval_mode auto_paper may NOT answer a ticket (#285), or None when it may: only
+    with paper true and approval_mode auto_paper, and never with a live flag. run_day checks
+    it at start-up, approve() again at every ticket."""
+    if live:
+        return "auto_paper never runs with a live flag"
+    if getattr(limits, "paper", None) is not True:
+        return "auto_paper requires paper true"
+    mode = getattr(limits, "approval_mode", None)
+    if mode != AUTO_PAPER_APPROVAL:
+        return f"approval_mode is {mode!r}, not {AUTO_PAPER_APPROVAL!r}"
+    return None
+
+
+class AutoPaperApprover:
+    """Answers run_day's tickets "yes" without a human, in approval_mode auto_paper (#285).
+
+    approve() consults it at each ticket, after propose() passed. The limits are read again:
+      - paper true and approval_mode auto_paper: the ticket is written out (`write`),
+        journaled with the outcome, and answered "yes"; approved_by is "auto_paper";
+      - approval_mode switched back to "manual": the human is asked, as in manual mode;
+      - anything else (an unreadable limits config, paper not true): no approval, journaled
+        as declined.
+    Everything after the answer is unchanged: the re-check (plan expiry, event gate,
+    risk_check with the kill switch, quote age, a changed plan), check_before_send, every cap,
+    the reconciler and the flat-by. `last_answer` is the answer it gave at the last ticket
+    ("yes", or None when it gave none)."""
+
+    def __init__(self, write: Callable[[str], None]) -> None:
+        self.write = write
+        self.last_answer: str | None = None
 
 
 def wall_clock() -> datetime:
@@ -394,6 +436,7 @@ def approve(
     p: Proposal, ledger: PlanLedger, *, journal: Journal, ask: Ask = input,
     clock: Clock = wall_clock, quotes: Quotes | None = None,
     events: EventSource | None = None, sends: bool = False,
+    approver: AutoPaperApprover | None = None,
 ) -> Outcome:
     """Ask a human to approve `p`, re-check it, and journal the result. Never sends an order
     (pipeline/send.py does, after an approval); `sends` only changes the ticket's words.
@@ -409,6 +452,11 @@ def approve(
     journal.exclusive() (#107); if that lock cannot be taken, JournalError is raised and
     nothing is approved.
     The quote and the event gate for the re-check are fetched before the lock (#148).
+
+    With an `approver` (approval_mode auto_paper, #285) the ticket may be answered "yes"
+    without asking: see AutoPaperApprover. Every entry for an asked ticket records its text
+    ("ticket"); an approved entry records who approved it ("approved_by": "ivan" or
+    "auto_paper").
     """
     if not p.ok:
         try:  # audit trail for a refused BUY; a broken journal must not hide the refusal
@@ -416,12 +464,36 @@ def approve(
         except JournalError:
             pass
         return Outcome("no_order", p.reason, p)
-    try:
-        answer = ask(render_ticket(p, sends=sends) + "\n" + approval_prompt(p, sends=sends))
-    except EOFError:
-        answer = ""
+    ticket = render_ticket(p, sends=sends) + "\n" + approval_prompt(p, sends=sends)
+    approved_by = HUMAN_APPROVER
+    answer: object = ""
+    if approver is not None:
+        approver.last_answer = None
+        try:  # read again at every ticket: switching back to manual takes effect here
+            now_limits = load_checked_limits()
+        except ValueError as exc:
+            refusal, manual = str(exc), False
+        else:
+            refusal = auto_paper_refusal(now_limits)
+            manual = now_limits.approval_mode == MANUAL_APPROVAL
+        if refusal is None:
+            approver.write(ticket)
+            approver.write(AUTO_YES_LINE)
+            approver.last_answer = answer = "yes"
+            approved_by = AUTO_PAPER_APPROVAL
+        elif not manual:
+            reason = f"auto approval refused: {refusal}"
+            approver.write(ticket)
+            approver.write(f"no order: {reason}")
+            journal.append(_entry(p, "declined", reason, ticket=ticket))
+            return Outcome("declined", reason, p)
+    if approved_by == HUMAN_APPROVER:
+        try:
+            answer = ask(ticket)
+        except EOFError:
+            answer = ""
     if not is_yes(answer):
-        journal.append(_entry(p, "declined", "not approved"))
+        journal.append(_entry(p, "declined", "not approved", ticket=ticket))
         return Outcome("declined", "not approved", p)
 
     # #107: the re-check (which reads today's DayState from the journal) and the approved
@@ -435,12 +507,14 @@ def approve(
         if not again.ok:
             reason = f"re-check failed at {again.stage}: {again.reason}"
             journal.append(
-                _entry(p, "refused_after_approval", reason, recheck_at=again.checked_at))
+                _entry(p, "refused_after_approval", reason, recheck_at=again.checked_at,
+                       ticket=ticket, approved_by=approved_by))
             return Outcome("refused_after_approval", reason, p, again)
         if _order_part(again.sized) != _order_part(p.sized) or again.plan != p.plan:
             reason = "the re-built order differs from the approved ticket"
             journal.append(
-                _entry(p, "changed_after_approval", reason, recheck_at=again.checked_at))
+                _entry(p, "changed_after_approval", reason, recheck_at=again.checked_at,
+                       ticket=ticket, approved_by=approved_by))
             return Outcome("changed_after_approval", reason, p, again)
 
         approved_at = datetime.fromisoformat(again.checked_at)
@@ -448,5 +522,5 @@ def approve(
         journal.append(
             _entry(again, APPROVED, None, approved_at=again.checked_at, plan_age_s=age,
                    client_order_id=client_order_id(again.run_id, again.plan_id),
-                   expires_at=again.expires_at))
+                   expires_at=again.expires_at, approved_by=approved_by, ticket=ticket))
         return Outcome(APPROVED, None, p, again, again.checked_at, age)
