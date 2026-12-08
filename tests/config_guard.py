@@ -10,7 +10,8 @@ trading_enabled). Two layers, imported by tests/conftest.py and ui/tests/conftes
   - tripwire: opening one of the two real files raises, and the test fails at teardown even
     when the code under test swallowed the error. It covers opens through Python (not another
     process, and not a raw Win32 CreateFileW such as ui/api/readers/shared_open.py, whose
-    paths the redirect covers).
+    paths the redirect covers). It compares absolute paths, not resolved ones, so a symlink or
+    a short name would get past it: it is the second layer, behind the redirect.
 """
 from __future__ import annotations
 
@@ -39,6 +40,7 @@ for _name in ("limits.example.json", "run_day.example.json"):
 # (`from pipeline.budget import CONFIG_PATH`), so each module is patched where it keeps one.
 _REDIRECTS = (
     ("tools.config", "CONFIG_DIR", EXAMPLE_CONFIG_DIR),
+    ("pipeline.budget", "CONFIG_DIR", EXAMPLE_CONFIG_DIR),
     ("pipeline.budget", "CONFIG_PATH", EXAMPLE_CONFIG_DIR / "run_day.json"),
     ("pipeline.scan_replay", "CONFIG_PATH", EXAMPLE_CONFIG_DIR / "run_day.json"),
     ("pipeline.universe_check", "CONFIG_PATH", EXAMPLE_CONFIG_DIR / "run_day.json"),
