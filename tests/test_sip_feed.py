@@ -482,7 +482,14 @@ def test_a_decision_refused_for_a_lapsed_sip_quote_alerts(tmp_path, monkeypatch)
     assert p.reason == reason  # the trigger matches what propose really writes
 
 
-def test_main_refuses_when_the_build_finds_an_invalid_feed(monkeypatch, capsys):
+def test_main_refuses_when_the_build_finds_an_invalid_feed(tmp_path, monkeypatch, capsys):
+    import pipeline.budget as pbud
+    from tests.test_run_day import EXAMPLE
+    # a run_day.json of the test's own, never this machine's config (CI has none)
+    (tmp_path / "run_day.json").write_text(json.dumps({**EXAMPLE, "universe": ["SA"]}),
+                                           encoding="utf-8")
+    monkeypatch.setattr(pbud, "CONFIG_PATH", tmp_path / "run_day.json")
+
     def build(config, *, clock, send):
         raise ValueError("invalid limits: market_data_feed must be one of sip, iex, got 'x'")
     clock = lambda: datetime(2026, 11, 23, 9, 0, tzinfo=NY)  # noqa: E731
