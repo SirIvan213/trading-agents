@@ -137,10 +137,10 @@ and dropped, with no retry.
 
 1. Install the ntfy app on your phone (Android or iOS).
 2. Make a long random topic name. Anyone who knows it can read your notifications, so treat
-   it like a password. For example, in PowerShell:
+   it like a password. Generate one in the repo folder (43 random characters):
 
    ```
-   -join ((48..57) + (65..90) + (97..122) | Get-Random -Count 32 | ForEach-Object {[char]$_})
+   .venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))"
    ```
 
    It must be 20 to 64 characters, using only letters, digits, `_` and `-`. A shorter topic,

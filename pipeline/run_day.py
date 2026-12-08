@@ -365,8 +365,11 @@ def decide_one(day: Day, symbol: str, limits: Any) -> str | None:
     asker = day.terminal.asker(lambda: due["at"], day.clock)
 
     def ask(prompt: str) -> str:  # #207: the phone hears of a ticket as it is asked
-        day.notifier.post(ticket_message(
-            symbol, due["at"].astimezone(NY).strftime("%H:%M:%S ET")))
+        try:
+            day.notifier.post(ticket_message(
+                symbol, due["at"].astimezone(NY).strftime("%H:%M:%S ET")))
+        except Exception:  # noqa: BLE001 - a notification never touches the approval
+            pass
         return asker(prompt)
 
     # #285: an approver only when this run STARTED in auto_paper (run_day checked paper and no

@@ -43,6 +43,7 @@ import os
 import queue
 import re
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -51,6 +52,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Any, Protocol
 
 from journal.log import JournalError, unresolved_blocks
@@ -67,7 +69,9 @@ QUEUE_MAX = 100
 DEDUPE_S = 300.0
 CLOSE_WAIT_S = 10.0
 MAX_TITLE = 120
-MAX_BODY = 1500
+MAX_BODY = 1500  # characters
+MAX_BODY_BYTES = 3800  # under ntfy's 4096-byte limit (more becomes an attachment)
+ROOT = Path(__file__).resolve().parent.parent
 
 URGENT, HIGH, DEFAULT = "urgent", "high", "default"
 MANUAL_ACTION = "MANUAL ACTION NEEDED"
@@ -181,18 +185,23 @@ def make_sender(env: Mapping[str, str] | None = None) -> NtfySender | None:
 # Scrubbing: no keys, account numbers or file paths in a message
 # ------------------------------------------------------------------------------------------
 
-_SECRET_NAME = re.compile(r"(KEY|SECRET|TOKEN|PASSWORD|TOPIC)$")
+# SEC_USER_AGENT holds a name and an email address
+_SECRET_NAME = re.compile(r"(KEY|SECRET|TOKEN|PASSWORD|TOPIC|AGENT)$")
+_NOT_IN_PATH = r"[^\s'\"]*"
 _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"https?://\S+"), "[url]"),
-    (re.compile(r"(?<![\w])[A-Za-z]:[\\/]\S*"), "[path]"),  # C:\... or C:/...
-    (re.compile(r"\\\\\S+"), "[path]"),  # \\server\share
+    (re.compile(r"https?://[^\s'\"]+"), "[url]"),
+    (re.compile(r"(?<![\w])[A-Za-z]:[\\/]" + _NOT_IN_PATH), "[path]"),  # C:\... or C:/...
+    (re.compile(r"\\\\[^\s'\"]+"), "[path]"),  # \\server\share
     (re.compile(r"(?<![\w.:])~?/(?:[\w.-]+/)+[\w.-]*"), "[path]"),  # /home/x/...
     (re.compile(r"\b[\w.-]+(?:[\\/][\w.-]+)+\.[A-Za-z]\w*\b"), "[path]"),  # journal/x.json
+    (re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"), "[email]"),
     (re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
                 r"[0-9a-fA-F]{12}\b"), "[id]"),  # Alpaca account and order ids
     (re.compile(r"\bta-[0-9a-f]{32}\b"), "[order]"),  # journal.orders.client_order_id
+    (re.compile(r"\b[0-9a-f]{32}\b"), "[id]"),
     (re.compile(r"\bPA(?=[0-9A-Z]*\d)[0-9A-Z]{6,}\b"), "[account]"),  # Alpaca account number
-    (re.compile(r"\d{8,}"), "[number]"),
+    # a long digit run that is not part of a decimal number (a price or P&L stays as recorded)
+    (re.compile(r"(?<![\d.])\d{8,}(?![\d.]*\.\d|\d)"), "[number]"),
 )
 
 
@@ -202,12 +211,28 @@ def _secret_values(env: Mapping[str, str]) -> list[str]:
     return sorted(values, key=len, reverse=True)
 
 
+def _local_dirs(env: Mapping[str, str]) -> list[str]:
+    """This machine's home, repo and temp folders: a path under one is removed whole, even
+    with a space in it (C:\\Users\\jane doe\\...)."""
+    found = {str(Path.home()), str(ROOT), tempfile.gettempdir(),
+             env.get("USERPROFILE", ""), env.get("HOME", "")}
+    out = set()
+    for d in found:
+        d = d.strip().rstrip("\\/")
+        if len(d) >= 4 and ("\\" in d or "/" in d):
+            out |= {d, d.replace("\\", "/")}
+    return sorted(out, key=len, reverse=True)
+
+
 def scrub(text: object, env: Mapping[str, str] | None = None) -> str:
-    """`text` without secret environment values, URLs, file paths, account or order ids and
-    long digit runs."""
+    """`text` without secret environment values, local folders and paths, URLs, email
+    addresses, account or order ids and long digit runs. Prices and P&L stay as recorded."""
+    env = os.environ if env is None else env
     out = str(text)
-    for secret in _secret_values(os.environ if env is None else env):
+    for secret in _secret_values(env):
         out = out.replace(secret, "[redacted]")
+    for folder in _local_dirs(env):
+        out = re.sub(re.escape(folder) + _NOT_IN_PATH, "[path]", out, flags=re.IGNORECASE)
     for pattern, replacement in _PATTERNS:
         out = pattern.sub(replacement, out)
     return out
@@ -216,6 +241,14 @@ def scrub(text: object, env: Mapping[str, str] | None = None) -> str:
 # ------------------------------------------------------------------------------------------
 # The queue and its worker
 # ------------------------------------------------------------------------------------------
+
+def _fit(body: str) -> str:
+    """At most MAX_BODY characters and MAX_BODY_BYTES bytes of UTF-8."""
+    body = body[:MAX_BODY]
+    while len(body.encode("utf-8")) > MAX_BODY_BYTES:
+        body = body[:-50]
+    return body
+
 
 def _stderr(line: str) -> None:
     try:
@@ -259,7 +292,12 @@ class Notifier:
         try:
             if key is not None and not self._fresh(key):
                 return False
-            return self._put(message)
+            if self._put(message):
+                return True
+            if key is not None:  # never queued: a later repeat may still be sent
+                with self._lock:
+                    self._last.pop(key, None)
+            return False
         except Exception:  # noqa: BLE001 - never into the trading path
             return False
 
@@ -310,6 +348,8 @@ class Notifier:
         try:
             self._queue.put_nowait(item)
         except queue.Full:
+            # _dropping is read and set without the lock: a race only costs one extra or
+            # one missing log line
             if not self._dropping:  # one line when dropping starts, not one per message
                 self._dropping = True
                 self._log("notifications are being dropped: the queue is full "
@@ -341,7 +381,7 @@ class Notifier:
     def _send(self, message: Message) -> None:
         try:
             clean = Message(scrub(message.title, self._env)[:MAX_TITLE],
-                            scrub(message.body, self._env)[:MAX_BODY],
+                            _fit(scrub(message.body, self._env)),
                             message.priority, message.tags)
             self._sender.send(clean)
         except NotifySendError as exc:
@@ -387,8 +427,10 @@ def notifier_from_env(env: Mapping[str, str] | None = None, *,
 # ------------------------------------------------------------------------------------------
 
 def alert_key(text: str) -> str:
-    """Alerts that differ only in their digits (a time, a count, an age) are one repeat."""
-    return "alert:" + re.sub(r"\d+", "#", text)
+    """Alerts that differ only in a clock time or an age in seconds are one repeat. Every
+    other number (a block id, a share count) keeps two alerts apart."""
+    folded = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", "#:#", text)
+    return "alert:" + re.sub(r"\b\d+(?:\.\d+)? ?s\b", "# s", folded)
 
 
 def alert_message(text: str) -> Message:
@@ -426,7 +468,7 @@ def answer_message(symbol: str, status: str, reason: str | None, *, approved_by:
     built it (the re-checked order when there is one)."""
     why = f" ({reason})" if reason else ""
     if status == "approved_not_sent":
-        sent_line = f" Sent to the Alpaca paper account: {sent}." if sent else ""
+        sent_line = f" Send result: {sent}." if sent else ""
         return Message(f"run_day: BUY {symbol} approved",
                        f"{symbol}: approved by {approved_by}." + _order_line(order, limit)
                        + sent_line, DEFAULT, ("white_check_mark",))
@@ -604,7 +646,7 @@ def main(argv: list[str] | None = None, *, env: Mapping[str, str] | None = None,
         return 2
     if sender is None:
         if env is None:
-            from pipeline.smoke_common import ROOT, load_dotenv
+            from pipeline.smoke_common import load_dotenv
             try:
                 load_dotenv(ROOT / ".env")  # values never printed
             except ValueError as exc:

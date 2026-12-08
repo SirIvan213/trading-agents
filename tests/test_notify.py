@@ -245,6 +245,34 @@ def test_scrub_keeps_ordinary_words():
     assert scrub(msg, {}) == msg
 
 
+def test_scrub_keeps_recorded_money_whole():
+    msg = ("avg price 187.123456789; realized P&L -12345678.00; total +123456789.5; "
+           "tokens 600000")
+    assert scrub(msg, {}) == msg
+
+
+def test_scrub_removes_ids_emails_and_whole_local_paths():
+    home = "C:\\Users\\jane doe"  # a home folder with a space in its name
+    env = {"SEC_USER_AGENT": "Jane Doe jane@example.com", "USERPROFILE": home}
+    text = (f"cannot write '{home}\\trading-agents-dev\\journal\\cache' "
+            f"id 0123456789abcdef0123456789abcdef by someone@example.org; "
+            f"agent Jane Doe jane@example.com; 'C:\\x\\j.jsonl' end")
+    out = scrub(text, env)
+    for gone in (home, "doe", "journal\\cache", "0123456789abcdef", "someone@",
+                 "jane@", "Jane Doe", "j.jsonl"):
+        assert gone not in out, gone
+    assert "'[path]'" in out and out.endswith("end") and "[id]" in out and "[email]" in out
+
+
+def test_a_long_body_fits_ntfys_byte_limit():
+    rec = Recording()
+    n = notifier(rec)
+    n.post(Message("t", "€" * 5000))
+    n.close(5)
+    (m,) = rec.got
+    assert len(m.body.encode("utf-8")) <= nt.MAX_BODY_BYTES and len(m.body) <= nt.MAX_BODY
+
+
 def test_the_worker_scrubs_every_message():
     rec = Recording()
     n = notifier(rec, env={"FMP_API_KEY": "fmpkey123456"})
@@ -259,12 +287,13 @@ def test_the_worker_scrubs_every_message():
 def test_post_never_blocks_on_a_hanging_sender(hanging):
     logs: list[str] = []
     n = notifier(hanging, logs, queue_max=5)
+    assert n.post(Message("t", "the worker takes this one and hangs"))
+    assert hanging.started.wait(5)
     t0 = time.perf_counter()
     results = [n.post(Message("t", f"m{i}")) for i in range(1000)]
     assert time.perf_counter() - t0 < 1.0
-    assert hanging.started.wait(5)
-    assert 5 <= results.count(True) <= 6  # the queue, and the one the worker holds
-    assert sum("dropped" in line for line in logs) == 1  # one line, not 994
+    assert results.count(True) == 5 and results[:5] == [True] * 5  # the queue's size
+    assert sum("dropped" in line for line in logs) == 1  # one line, not 995
     t0 = time.perf_counter()
     n.close()
     assert time.perf_counter() - t0 < 2.0  # waits close_wait_s, never the sender
@@ -314,6 +343,29 @@ def test_a_repeated_alert_is_sent_once_per_window():
     assert n.post(alert_message(again), key=alert_key(again))
     n.close(5)
     assert [m.body for m in rec.got] == [first, other, again]
+
+
+def test_two_different_blocks_are_two_alerts_and_times_and_ages_fold():
+    a = "new entries blocked (rb-3 orphan): SPY position (2 shares) at 10:01:02"
+    b = "new entries blocked (rb-4 orphan): SPY position (2 shares) at 10:01:02"
+    assert alert_key(a) != alert_key(b)
+    assert alert_key("SPY: not flat (since 10:01:02), 15 s") == alert_key(
+        "SPY: not flat (since 10:07:40), 415 s")
+    assert alert_key("SPY position (2 shares)") != alert_key("SPY position (3 shares)")
+
+
+def test_an_alert_the_full_queue_dropped_is_not_counted_as_sent(hanging):
+    n = notifier(hanging, queue_max=1)
+    assert n.post(Message("t", "the worker hangs on this"))
+    assert hanging.started.wait(5)
+    assert n.post(Message("t", "fills the queue"))
+    text = "MANUAL ACTION NEEDED: SPY"
+    assert not n.post(alert_message(text), key=alert_key(text))  # dropped: queue full
+    hanging.release.set()
+    deadline = time.perf_counter() + 5
+    while not n.post(alert_message(text), key=alert_key(text)):  # the queue drains
+        assert time.perf_counter() < deadline, "a dropped alert blocked its repeat"
+        time.sleep(0.01)
 
 
 def test_jobs_run_in_the_worker_and_coalesce(hanging):
