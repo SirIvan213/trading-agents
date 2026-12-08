@@ -459,8 +459,8 @@ def test_other_scan_failures_do_not_blame_the_subscription(tmp_path, monkeypatch
 
 def test_a_decision_refused_for_a_lapsed_sip_quote_alerts(tmp_path, monkeypatch):
     day, dec, out = _day(tmp_path, monkeypatch, universe=SYMS[:1])
-    reason = (f"live quote unavailable (RuntimeError): Alpaca refused real-time SIP market data "
-              f"(HTTP 403): {SIP_LAPSE_HINT}")
+    # the exact reason propose gives a refused SIP quote (checked against propose below)
+    reason = f"live quote unavailable (RuntimeError): SIP refused, {SIP_LAPSE_HINT}"
 
     def decide(symbol, *, before_analysts, **kw):
         before_analysts()
@@ -472,7 +472,14 @@ def test_a_decision_refused_for_a_lapsed_sip_quote_alerts(tmp_path, monkeypatch)
     rd.run_day(day, limits=RD_LIMITS)
     alerts = entries(day, "run_day_alert")
     assert len(alerts) == 1 and SIP_LAPSE_HINT in alerts[0]["message"]
+    assert "no IEX fallback" in alerts[0]["message"] and "check_sip" in alerts[0]["message"]
     assert alerts[0]["symbol"] == SYMS[0]
+    monkeypatch.setattr(of, "load_checked_limits", lambda *a, **k: LIMITS)
+    from journal.log import Journal
+    p = propose(sealed_ledger(), "plan-1", journal=Journal(tmp_path / "p.jsonl"),
+                clock=lambda: T0, quotes=quotes_from(SnapData("sip", T0, fail=refused_403())),
+                events=events_clear())
+    assert p.reason == reason  # the trigger matches what propose really writes
 
 
 def test_main_refuses_when_the_build_finds_an_invalid_feed(monkeypatch, capsys):
