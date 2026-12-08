@@ -35,7 +35,7 @@ from pipeline.ledger import PlanLedger
 from pipeline.market import NY
 from pipeline.orders import build_order, select_plan
 from tools.broker import BrokerError, bracket_request
-from tools.feed import sip_refusal
+from tools.feed import SIP_LAPSE_HINT, sip_refusal
 from tools.market_calendar import CalendarError, day_times
 from tools.risk_check import check_order
 
@@ -201,9 +201,9 @@ def propose(
         quote = quotes(plan.symbol)
     except Exception as exc:  # noqa: BLE001 - a data error must never raise out of propose
         # #271: a refused SIP request says the subscription may have lapsed (never a fallback)
-        lapse = sip_refusal(exc, feed)
+        lapse = sip_refusal(exc, feed) is not None
         return refuse("quote", f"live quote unavailable ({type(exc).__name__})"
-                      + (f": {lapse}" if lapse else ""), plan)
+                      + (f": SIP refused, {SIP_LAPSE_HINT}" if lapse else ""), plan)
     sized = build_order(plan, limits, now, quote)
     if sized.get("ok") is not True:
         return refuse("size", str(sized.get("reason", "order could not be built")), plan, sized)

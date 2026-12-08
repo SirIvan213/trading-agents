@@ -42,7 +42,8 @@ class ScanCriteria:
     direction: str = "up"  # "up" (long-only phase) or "both"
     # Staleness (#12): with `now`, a latestTrade or latestQuote older than this is rejected,
     # so a halted stock cannot look like a live gap. 120 s catches a 5-minute LULD halt
-    # within two minutes; liquid names on the IEX feed trade and quote far more often.
+    # within two minutes; liquid names trade and quote far more often (tuned on IEX; SIP
+    # prints more often still, #268).
     max_quote_age_s: int = 120
 
     def __post_init__(self) -> None:
@@ -256,8 +257,9 @@ def rejected_by_reason(rejected: object) -> dict:
     only: dict[str, int] = {}
     for item in rejected if isinstance(rejected, list) else []:
         reasons = item.get("reasons") if isinstance(item, dict) else None
-        keys = {reason_key(r) for r in reasons} if isinstance(reasons, list) else {"other"}
-        for k in keys or {"other"}:
+        keys = {reason_key(r) for r in reasons} if isinstance(reasons, list) else set()
+        keys = keys or {"other"}  # a malformed or empty reasons list is "other" in both counts
+        for k in keys:
             by[k] = by.get(k, 0) + 1
         if len(keys) == 1:
             (k,) = keys

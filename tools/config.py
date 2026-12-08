@@ -60,7 +60,7 @@ class Limits:
     # re-check. A missing key means true, so existing configs keep working.
     trading_enabled: bool = True
     # Gappy opening ranges (#14): exit_plan refuses an orb setup whose 15-minute opening
-    # range is missing more than this many minutes of bars (thin names on IEX data).
+    # range is missing more than this many minutes of bars (thin names, mostly on IEX data).
     max_or_missing_minutes: int = 3
     # Slippage on market entries (#68): sizing adds max(spread, slippage_pct% of entry, 0.01)
     # per share, from a live quote at most max_order_quote_age_s old (tools/slippage.py).

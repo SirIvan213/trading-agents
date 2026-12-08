@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 import pipeline.check_sip as cs
+from tools.config import CONFIG_DIR, load_limits
 from tools.feed import SIP_LAPSE_HINT
 
 NY = ZoneInfo("America/New_York")
@@ -44,6 +45,9 @@ class Fetch:
 def keys(monkeypatch):
     monkeypatch.setenv("ALPACA_API_KEY", KEY)
     monkeypatch.setenv("ALPACA_SECRET_KEY", SECRET)
+    # the example limits, whatever config/limits.json holds on this machine
+    monkeypatch.setattr(cs, "load_limits",
+                        lambda: load_limits(CONFIG_DIR / "limits.example.json"))
 
 
 def run(capsys, fetch, now=IN_SESSION, argv=("--no-dotenv",)):
@@ -113,6 +117,22 @@ def test_missing_keys_refuse_before_any_request(capsys, monkeypatch):
     fetch = Fetch(reply(IN_SESSION))
     code, _ = run(capsys, fetch)
     assert code == cs.REFUSED and fetch.calls == []
+
+
+@pytest.mark.parametrize("exc", [ValueError("invalid limits"), AttributeError("list"),
+                                 OSError("unreadable")])
+def test_an_unreadable_limits_config_refuses_before_any_request(capsys, monkeypatch, exc):
+    def broken():
+        raise exc
+    monkeypatch.setattr(cs, "load_limits", broken)
+    fetch = Fetch(reply(IN_SESSION))
+    code, text = run(capsys, fetch)
+    assert code == cs.REFUSED and fetch.calls == [] and "limits config" in text
+
+
+def test_a_sip_refusal_never_exits_1():
+    # Python exits 1 on a crash; that must never read as "SIP refused"
+    assert 1 not in (cs.OK, cs.REFUSED, cs.FAILED, cs.NOT_CONFIRMED, cs.REFUSED_SIP)
 
 
 def test_a_bad_symbol_refuses_before_any_request(capsys):

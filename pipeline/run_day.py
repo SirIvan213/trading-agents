@@ -352,7 +352,9 @@ def decide_one(day: Day, symbol: str, limits: Any) -> str | None:
         day.alert(f"{symbol}: {result.record_error}", symbol=symbol)
     outcome = getattr(result, "outcome", None)
     if outcome is not None and SIP_LAPSE_HINT in str(getattr(outcome, "reason", None) or ""):
-        day.feed_alert(f"{symbol}: no order: {outcome.reason}", symbol=symbol)  # #271
+        day.feed_alert(f"{symbol}: no order: {outcome.reason}. There is no IEX fallback: "
+                       "check the subscription, then run python -m pipeline.check_sip during "
+                       "market hours.", symbol=symbol)  # #271
     if outcome is not None:
         day.write(f"{symbol}: {outcome.status}" + (f" ({outcome.reason})"
                                                    if outcome.reason else ""))
@@ -969,7 +971,8 @@ def main(argv: list[str] | None = None, *, clock: Callable[[], datetime] = wall_
         return NOT_SCHEDULED
     try:
         day = (build or _build_live)(config, clock=clock, send=args.send)
-    except ValueError as exc:  # an invalid limits config (the market-data feed, #271)
+    except ValueError as exc:  # an invalid limits config (the feed, #271), or any other
+        # ValueError while building the day: refused before any billed call
         print(f"refused: {exc}", file=sys.stderr)
         return REFUSED
     return run_day(day)

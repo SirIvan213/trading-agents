@@ -336,6 +336,20 @@ def test_a_refused_iex_quote_or_another_sip_error_does_not_mention_the_subscript
         assert p.stage == "quote" and SIP_LAPSE_HINT not in p.reason
 
 
+def test_a_failed_prefetch_keeps_the_feed(tmp_path, monkeypatch):
+    """_prefetched_sources: when the clock or the limits fail before the lock, the quote
+    source handed to the re-check still names its feed (the refusal records it)."""
+    def broken():
+        raise ValueError("limits config is invalid")
+    monkeypatch.setattr(of, "load_checked_limits", broken)
+    p = SimpleNamespace(plan=SimpleNamespace(symbol="TSLA"))
+    q, e = of._prefetched_sources(p, lambda: T0, quotes_from(SnapData("sip", T0)),
+                                  events_clear())
+    assert quote_feed(q) == "sip"
+    with pytest.raises(ValueError):
+        q("TSLA")
+
+
 def test_a_sip_refusal_at_the_re_check_is_refused_after_approval(tmp_path, fixed_limits):
     from journal.log import Journal
     journal = Journal(tmp_path / "j.jsonl")
@@ -545,12 +559,13 @@ def test_rejected_by_reason_counts_symbols_per_criterion():
 def test_rejected_by_reason_is_bounded_and_carries_no_text():
     rejected = [{"symbol": f"S{i}", "reasons": [f"volume {i} below minimum 100000 <b>x</b>"]}
                 for i in range(200)]
-    rejected += ["junk", {"symbol": "X"}, {"symbol": "Y", "reasons": "gap"}]
+    rejected += ["junk", {"symbol": "X"}, {"symbol": "Y", "reasons": []}]
     out = S.rejected_by_reason(rejected)
     for counts in out.values():
         assert set(counts) <= set(S.REASON_KEYS)
         assert all(isinstance(v, int) and 0 < v <= len(rejected) for v in counts.values())
     assert out["rejected_by_reason"] == {"volume": 200, "other": 3}
+    assert out["only_failure"] == {"volume": 200, "other": 3}
     assert "<b>" not in json.dumps(out)
     assert S.rejected_by_reason(None) == {"rejected_by_reason": {}, "only_failure": {}}
 

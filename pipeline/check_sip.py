@@ -18,7 +18,7 @@ Never the keys, the account, or any price.
 Keys come from ALPACA_API_KEY / ALPACA_SECRET_KEY (the environment, or .env at the repo root;
 --env-file PATH or --no-dotenv choose otherwise).
 
-Exit codes: 0 SIP allowed and real time; 1 SIP refused (HTTP 401 or 403: the subscription may
+Exit codes: 0 SIP allowed and real time; 5 SIP refused (HTTP 401 or 403: the subscription may
 have lapsed, or the keys are not entitled to it); 2 refused before any request (bad option,
 symbol, .env or limits config, or no keys); 3 the request failed otherwise (network, HTTP 5xx,
 an unreadable reply); 4 SIP allowed but real time not confirmed (outside the session, no
@@ -43,7 +43,8 @@ from tools.market_calendar import CalendarError, session_hours
 from tools.scan import _ts, fetch_snapshots, validate_symbols
 
 NY = ZoneInfo("America/New_York")
-OK, REFUSED_SIP, REFUSED, FAILED, NOT_CONFIRMED = 0, 1, 2, 3, 4
+# 1 is left out: Python exits 1 on a crash, which must never read as "SIP refused".
+OK, REFUSED, FAILED, NOT_CONFIRMED, REFUSED_SIP = 0, 2, 3, 4, 5
 # A quote this old in the session is what the free plan's 15-minute delayed SIP looks like.
 DELAYED_S = 14 * 60
 
@@ -129,8 +130,9 @@ def main(argv: list[str] | None = None, *, fetch: Callable[..., Any] = fetch_sna
         return REFUSED
     try:
         limits = load_limits()
-    except (ValueError, OSError) as exc:
-        print(f"refused: {exc}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 - any unreadable limits config is a refusal
+        print(f"refused: the limits config cannot be read ({type(exc).__name__}: {exc})",
+              file=sys.stderr)
         return REFUSED
     code = load_env(args)
     if code is not None:

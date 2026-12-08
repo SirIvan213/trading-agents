@@ -47,7 +47,7 @@ and how old the quote is:
 .venv\Scripts\python.exe -m pipeline.check_sip
 ```
 
-Exit 0 means real-time SIP. Exit 1 means refused. Exit 4 means allowed but real time not
+Exit 0 means real-time SIP. Exit 5 means refused. Exit 4 means allowed but real time not
 confirmed (outside the session, or a delayed quote).
 
 Every `run_day_scan` journal entry records the `feed` it read and, per criterion, how many
@@ -338,7 +338,7 @@ Task Scheduler shows the last exit code as "Last Run Result" (0x0, 0x2 ...).
 ```
 
 Right after the open (6:30 AM Pacific), run `python -m pipeline.check_sip` once more. It must
-say `real time: yes` (exit 0). Exit 1 (refused) means the scan will find nothing today: check
+say `real time: yes` (exit 0). Exit 5 (refused) means the scan will find nothing today: check
 the subscription and the keys in the Alpaca dashboard.
 
 Start the UI and keep **http://127.0.0.1:8765/#/live** open:
