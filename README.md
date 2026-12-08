@@ -24,7 +24,8 @@ pre-filter (scan + odds) ──▶ Orchestrator
 
 - **Agents** (`agents/`) make judgments and return validated JSON.
 - **Tools** (`tools/`) fetch data and do all money math; they are plain, tested Python.
-- **Gates**: hard risk rules in code, paper trading by default, human approval per order.
+- **Gates**: hard risk rules in code, paper trading by default, human approval per order
+  (or, on paper only, `approval_mode: auto_paper`: the same checks with no human asked).
 
 Design inspired by [Jakeschincariol/day-trader-skill](https://github.com/Jakeschincariol/day-trader-skill) (MIT).
 
@@ -157,7 +158,9 @@ Without `--scheduled` it prints the day's plan and calls nothing.
 - **The day:** a scan at 09:40 ET over `config/run_day.json`'s universe. Then a decision cycle
   every 5 minutes until the day's entry end (NYSE calendar, early closes included), with at
   most 2 decisions per cycle and one per symbol per day. Each ticket is approved in the
-  watched console; no answer before the plan expires is declined.
+  watched console; no answer before the plan expires is declined. With
+  `"approval_mode": "auto_paper"` (paper only, #285) run_day answers the tickets itself and
+  every other check stays (`docs/run_day_task_scheduler.md`).
 - **Daily caps** (CLAUDE.md rule 6, `pipeline/budget.py`):
   - 10 decisions, counted when they start;
   - 600,000 tokens, every call reserving its worst case before it runs and settling to its

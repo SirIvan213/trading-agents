@@ -36,6 +36,9 @@ The day (New York time, the NYSE calendar in tools/market_calendar.py):
 A decision counts when it starts (run_decision's before_analysts hook, after the free SEC
 check). Each ticket is asked in the watched terminal until the moment the decision was
 counted + max_plan_age_s (never after the plan's expiry); no answer by then is declined.
+With limits.approval_mode "auto_paper" (#285; paper true, never with a live flag, else
+REFUSED) run_day answers the tickets itself: each is still printed and journaled, and every
+check after the answer is unchanged (pipeline.order_flow.AutoPaperApprover).
 
 A heartbeat file (journal/state/run_day.heartbeat.json) is rewritten at every step and, by a
 background thread, at least every HEARTBEAT_S seconds of real time, during decisions too: a
