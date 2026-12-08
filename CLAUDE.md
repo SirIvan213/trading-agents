@@ -255,8 +255,11 @@ The setup and the first paper day checklist are in `docs/run_day_task_scheduler.
   - #259 the uncovered-year flat-by inconsistency;
   - #260 duplicate blocks under `today_only`;
   - #261 the heartbeat pass stamp;
-  - #252 reconciler alert and block edge cases;
-  - #207 desktop notifications, not needed before the first paper day.
+  - #252 reconciler alert and block edge cases.
+
+Phone notifications (#207) go through ntfy (`pipeline/notify.py`, `NTFY_TOPIC` in `.env`). They
+are best effort and off the trading path: nothing that decides, approves, sends, reconciles or
+flattens waits for them.
 
 **UI track** (milestone "UI track", never blocks the phases):
 - Phase 5 side: #212 run_day live status for the UI, #231 run_day alerts and early

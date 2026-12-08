@@ -25,3 +25,5 @@ def _no_network(monkeypatch):
     monkeypatch.setattr(socket, "create_connection", _blocked)
     monkeypatch.setattr(socket.socket, "connect", _blocked)
     monkeypatch.setattr(socket.socket, "connect_ex", _blocked)
+    # #207: a topic exported in the shell must never give a test a real ntfy notifier
+    monkeypatch.delenv("NTFY_TOPIC", raising=False)
