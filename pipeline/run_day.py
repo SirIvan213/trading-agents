@@ -43,7 +43,9 @@ check after the answer is unchanged (pipeline.order_flow.AutoPaperApprover).
 A heartbeat file (journal/state/run_day.heartbeat.json) is rewritten at every step and, by a
 background thread, at least every HEARTBEAT_S seconds of real time, during decisions too: a
 heartbeat older than that means run_day stopped. Alerts are a console line and a journal
-entry (desktop notifications are a follow-up).
+entry, and a phone notification (#207, pipeline/notify.py: ntfy, best effort, sent by a
+background thread that nothing on the trading path waits for). Notifications also go out for
+each BUY ticket and its answer, fills, closes with realized P&L, and the day's summary.
 
 With a broker, the reconciler (pipeline/reconcile.py) runs in a thread every reconcile.POLL_S
 seconds and once before each decision, and writes its last-pass time to the heartbeat
@@ -86,7 +88,25 @@ from pipeline.events import listing_input, reporting_check
 from pipeline.filelock import LockTimeout, exclusive_file_lock
 from pipeline.flatten import flat_by_reached, still_open
 from pipeline.market import NY, run_scan
-from pipeline.order_flow import AutoPaperApprover, auto_paper_refusal, wall_clock
+from pipeline.notify import (
+    NULL_NOTIFIER,
+    TradeWatch,
+    alert_key,
+    alert_message,
+    answer_message,
+    journal_error_message,
+    notifier_from_env,
+    refused_message,
+    summary_job,
+    ticket_message,
+)
+from pipeline.order_flow import (
+    HUMAN_APPROVER,
+    AutoPaperApprover,
+    auto_paper_refusal,
+    limit_price,
+    wall_clock,
+)
 from pipeline.reconcile import POLL_S as RECONCILE_POLL_S
 from pipeline.reconcile import STALE_S as RECONCILE_STALE_S
 from pipeline.reconcile import Reconciler
@@ -172,6 +192,10 @@ class Day:
     # A live path was requested (#285). run_day has no --live today (argparse refuses one);
     # any future live flag must set this, and run_day refuses to start with it in every mode.
     live: bool = False
+    # #207: phone notifications (pipeline.notify). post() and job() never block or raise;
+    # NULL_NOTIFIER (off) unless the live build found an accepted NTFY_TOPIC
+    notifier: Any = NULL_NOTIFIER
+    trade_watch: Any | None = None  # with a broker: the fills and closes job (TradeWatch)
 
     @property
     def feed(self) -> str | None:
@@ -200,11 +224,26 @@ class Day:
             self.journal.append({"status": status, "at": at, **fields})
         except JournalError as exc:
             self.write(f"journal note failed ({status}): {exc}")
+            self.notifier.post(journal_error_message(f"a {status} entry was not journaled",
+                                                     exc), key=alert_key(f"journal:{status}"))
 
     def alert(self, message: str, **fields: Any) -> None:
-        """A console ALERT line and a journal entry (decision 11; desktop: a follow-up)."""
+        """A console ALERT line, a journal entry and a phone notification (decision 11,
+        #207)."""
         self.write(f"\aALERT: {message}")
+        self.notify_alert(message)
         self.note("run_day_alert", message=message, **fields)
+
+    def notify_alert(self, message: str) -> None:
+        """The phone notification for an alert (#207): high priority, urgent for MANUAL
+        ACTION NEEDED; a repeat within notify.DEDUPE_S is dropped. Never blocks."""
+        self.notifier.post(alert_message(message), key=alert_key(message))
+
+    def reconcile_alert(self, message: str) -> None:
+        """The reconciler's alerts (it journals them itself as reconcile_alert): run_day's
+        console, with the bell, and the phone."""
+        self.write(f"\aALERT: {message}")
+        self.notify_alert(message)
 
     def beat(self, phase: str | None = None) -> None:
         """Rewrite the heartbeat file (best effort)."""
@@ -323,7 +362,13 @@ def decide_one(day: Day, symbol: str, limits: Any) -> str | None:
     # The plan-age clock starts after the free SEC check, when the decision is counted: the
     # ticket's deadline counts from there, never later than the plan's expiry.
     due = {"at": start + age}
-    ask = day.terminal.asker(lambda: due["at"], day.clock)
+    asker = day.terminal.asker(lambda: due["at"], day.clock)
+
+    def ask(prompt: str) -> str:  # #207: the phone hears of a ticket as it is asked
+        day.notifier.post(ticket_message(
+            symbol, due["at"].astimezone(NY).strftime("%H:%M:%S ET")))
+        return asker(prompt)
+
     # #285: an approver only when this run STARTED in auto_paper (run_day checked paper and no
     # live flag), so a run started in manual never auto-approves. approve() reads the limits
     # again at every ticket: set to manual, the next ticket asks the human; set back to
@@ -371,7 +416,26 @@ def decide_one(day: Day, symbol: str, limits: Any) -> str | None:
     if outcome is not None:
         day.write(f"{symbol}: {outcome.status}" + (f" ({outcome.reason})"
                                                    if outcome.reason else ""))
+        _notify_answer(day, symbol, result, approver)
     return None
+
+
+def _notify_answer(day: Day, symbol: str, result: Any, approver: Any) -> None:
+    """#207: a BUY's outcome on the phone: who answered, and the order as the tools built it
+    (the re-checked order when there is one). Never raises."""
+    try:
+        outcome = result.outcome
+        p = getattr(outcome, "recheck", None) or getattr(outcome, "proposal", None)
+        order = getattr(p, "order", None) if p is not None else None
+        by = (AUTO_PAPER_APPROVAL if approver is not None
+              and getattr(approver, "last_answer", None) == "yes" else HUMAN_APPROVER)
+        sent = getattr(getattr(result, "sent", None), "status", None)
+        day.notifier.post(answer_message(
+            symbol, str(outcome.status), getattr(outcome, "reason", None), approved_by=by,
+            order=order, limit=limit_price(p) if order is not None else None,
+            sent=sent if isinstance(sent, str) else None))
+    except Exception:  # noqa: BLE001 - a notification never touches the decision
+        pass
 
 
 # ------------------------------------------------------------------------------------------
@@ -394,6 +458,9 @@ def reconcile_pass(day: Day, *, final: bool = False) -> bool:
     except Exception as exc:  # noqa: BLE001 - never kill the thread; staleness tells run_day
         day.alert(f"the reconcile pass failed ({type(exc).__name__}): {exc}")
         return False
+    finally:
+        if day.trade_watch is not None:  # #207: fills and closes, read in the notify worker
+            day.notifier.job("trades", day.trade_watch)
     if not report.get("complete"):
         return False  # it could not see everything (it alerted): not a pass for health
     day.reconciled_at = day.clock()
@@ -680,29 +747,39 @@ def skipped_today(journal: Journal, today: date) -> set[str]:
 # ------------------------------------------------------------------------------------------
 
 def run_day(day: Day, *, limits: Any | None = None) -> int:
-    """Run one trading day. Returns an exit code (OK, REFUSED, ALREADY_RUNNING, HELD)."""
+    """Run one trading day. Returns an exit code (OK, REFUSED, ALREADY_RUNNING, HELD). At
+    the end it waits at most notify.CLOSE_WAIT_S for queued notifications to go out."""
+    try:
+        return _run_day(day, limits)
+    finally:
+        day.notifier.close()
+
+
+def _refused(day: Day, why: str) -> int:
+    """REFUSED: the console line and a phone notification (#207)."""
+    day.write(f"refused: {why}")
+    day.notifier.post(refused_message(why))
+    return REFUSED
+
+
+def _run_day(day: Day, limits: Any | None) -> int:
     if day.broker is not None:
         allowed, why = broker_allowed()
         if not allowed:
-            day.write(f"refused: no broker until the reconciler and flatten job are merged: "
-                      f"{why}")
-            return REFUSED
+            return _refused(day, "no broker until the reconciler and flatten job are merged: "
+                                 f"{why}")
     try:
         limits = load_checked_limits(limits)
     except ValueError as exc:
-        day.write(f"refused: {exc}")
-        return REFUSED
+        return _refused(day, str(exc))
     if limits.paper is not True:
-        day.write("refused: paper must be true (CLAUDE.md rule 6)")
-        return REFUSED
+        return _refused(day, "paper must be true (CLAUDE.md rule 6)")
     if day.live:  # #285: run_day is paper only (CLAUDE.md rule 6), in every approval mode
-        day.write("refused: run_day is paper only and never runs with a live flag")
-        return REFUSED
+        return _refused(day, "run_day is paper only and never runs with a live flag")
     if limits.approval_mode == AUTO_PAPER_APPROVAL:  # #285: paper only, never with live
         why = auto_paper_refusal(limits, live=day.live)
         if why is not None:
-            day.write(f"refused: {why}")
-            return REFUSED
+            return _refused(day, why)
         day.write("approval_mode auto_paper: tickets are answered yes without a human, on the "
                   "Alpaca PAPER account only. To stop new entries: trading_enabled false.")
     day.limits = limits
@@ -725,11 +802,9 @@ def _locked_day(day: Day, limits: Any, now: datetime, today: date) -> int:
     if day.budget is None:
         day.budget = DailyBudget(day.config.caps, today, day.state_dir)
     elif day.budget.day != today:
-        day.write("refused: the New York day changed during start-up; start again")
-        return REFUSED
+        return _refused(day, "the New York day changed during start-up; start again")
     elif Path(day.budget.state_dir).resolve() != Path(day.state_dir).resolve():
-        day.write("refused: the budget and the day use different state folders")
-        return REFUSED
+        return _refused(day, "the budget and the day use different state folders")
     budget = day.budget
     try:
         budget.open_day(started_today=started_today(day.journal, today))
@@ -738,8 +813,7 @@ def _locked_day(day: Day, limits: Any, now: datetime, today: date) -> int:
         day.note("run_day_end", day=today.isoformat(), reason=str(exc))
         return OK
     except JournalError as exc:
-        day.write(f"refused: journal unreadable: {exc}")
-        return REFUSED
+        return _refused(day, f"journal unreadable: {exc}")
     try:
         day.skipped |= skipped_today(day.journal, today)
         # S6: the day-started marker is REQUIRED: without it, a lost budget file could
@@ -751,6 +825,8 @@ def _locked_day(day: Day, limits: Any, now: datetime, today: date) -> int:
                             "universe": list(day.config.universe)})
     except JournalError as exc:
         day.write(f"\aALERT: refused: the run_day_start entry could not be journaled: {exc}")
+        day.notifier.post(refused_message(
+            f"the run_day_start entry could not be journaled: {exc}"))
         return REFUSED
     pulse = _Pulse(day)
     pulse.start()
@@ -759,7 +835,9 @@ def _locked_day(day: Day, limits: Any, now: datetime, today: date) -> int:
         # them itself as reconcile_alert)
         day.reconciler = Reconciler(day.journal, day.reconcile_broker or day.broker,
                                     clock=day.clock, limits=limits,
-                                    alert=lambda m: day.write(f"\aALERT: {m}"))
+                                    alert=day.reconcile_alert)  # console and phone (#207)
+        day.trade_watch = TradeWatch(day.journal)  # #207: fills and closes, off the path
+        day.notifier.job("trades", day.trade_watch)  # its first run is the baseline
     try:
         return _the_day(day, limits, now, today, budget)
     except CapReached as exc:  # S9: a budget doubt anywhere ends the day cleanly
@@ -951,6 +1029,8 @@ def _end(day: Day, today: date, reason: str) -> int:
                       else f"unreadable ({type(exc).__name__})"}
     day.note("run_day_end", day=today.isoformat(), reason=reason, **counts)
     day.write(f"run_day ends: {reason} {counts}")
+    # #207: the day's summary, built from the journal in the notify worker
+    day.notifier.job("summary", summary_job(day.journal, today, counts, reason))
     day.beat("ended")
     return OK
 
@@ -1021,11 +1101,15 @@ def _build_live(config: RunDayConfig, *, clock: Callable[[], datetime], send: bo
         from tools.broker import AlpacaPaperBroker
         broker = AlpacaPaperBroker(load_checked_limits())
         reconcile_broker = AlpacaPaperBroker(load_checked_limits())  # its own client
+    # #207: phone notifications from NTFY_TOPIC; a missing or refused topic only turns them
+    # off (the line never shows the topic)
+    notifier, notify_line = notifier_from_env()
+    print(notify_line)
     # ONE budget (S5): the metered client, the metered data and the day's loop share it
     return Day(config=config, data=metered_live_data(budget, feed=feed), clients=client,
                journal=Journal(), clock=clock, sleep=time.sleep, terminal=WatchedTerminal(),
                state_dir=STATE_DIR, broker=broker, budget=budget,
-               reconcile_broker=reconcile_broker)
+               reconcile_broker=reconcile_broker, notifier=notifier)
 
 
 if __name__ == "__main__":
