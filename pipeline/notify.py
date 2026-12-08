@@ -471,13 +471,23 @@ def _read_orders(journal: Any) -> tuple[list[dict], dict[str, OrderState]]:
 
 
 class TradeWatch:
-    """A worker job: the fills and closes recorded since the last check. The first check
-    only takes the baseline, so a restart does not announce the day's earlier fills again.
-    A journal that cannot be read now is read again at the next check."""
+    """A worker job: the fills and closes recorded since the last check. run_day takes the
+    baseline at start-up (one lock-free read, before any decision or reconcile pass), so a
+    restart does not announce the day's earlier fills again; without a baseline the first
+    check only takes one. A journal that cannot be read now is read again at the next
+    check."""
 
     def __init__(self, journal: Any) -> None:
         self._journal = journal
         self._seen: dict[str, tuple[int, str]] | None = None
+
+    def baseline(self) -> None:
+        """What is already filled and closed: never announced. Never raises."""
+        try:
+            _, orders = _read_orders(self._journal)
+            self._seen = {cid: (o.filled_qty, o.status) for cid, o in orders.items()}
+        except Exception:  # noqa: BLE001 - the first check takes the baseline instead
+            self._seen = None
 
     def __call__(self) -> list[Message]:
         try:

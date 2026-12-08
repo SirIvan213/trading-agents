@@ -836,8 +836,9 @@ def _locked_day(day: Day, limits: Any, now: datetime, today: date) -> int:
         day.reconciler = Reconciler(day.journal, day.reconcile_broker or day.broker,
                                     clock=day.clock, limits=limits,
                                     alert=day.reconcile_alert)  # console and phone (#207)
-        day.trade_watch = TradeWatch(day.journal)  # #207: fills and closes, off the path
-        day.notifier.job("trades", day.trade_watch)  # its first run is the baseline
+        if day.notifier.enabled:  # #207: fills and closes, checked in the notify worker
+            day.trade_watch = TradeWatch(day.journal)
+            day.trade_watch.baseline()  # what is already filled or closed is not announced
     try:
         return _the_day(day, limits, now, today, budget)
     except CapReached as exc:  # S9: a budget doubt anywhere ends the day cleanly
