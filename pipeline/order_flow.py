@@ -103,7 +103,8 @@ class AutoPaperApprover:
       - paper true and approval_mode auto_paper: the ticket is written out (`write`),
         journaled with the outcome, and answered "yes"; approved_by is "auto_paper";
       - approval_mode switched back to "manual": the human is asked, as in manual mode;
-      - anything else (an unreadable limits config, paper not true): no approval, journaled
+      - anything else (an unreadable limits config, which includes auto_paper without
+        paper true): no approval, journaled
         as declined with "approval_mode": "auto_paper", so it never reads as a human's no.
     Everything after the answer is unchanged: the re-check (plan expiry, event gate,
     risk_check with the kill switch, quote age, a changed plan), check_before_send, every cap,

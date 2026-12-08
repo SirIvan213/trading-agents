@@ -113,8 +113,8 @@ as "approved, not sent".
 
 - **Approving a ticket** (`"approval_mode": "manual"`, the default). The console shows each
   order ticket, rings the bell, and says by when to answer. Type `yes` and Enter to approve.
-  Anything else, or no answer before the plan expires, is declined. A `yes` typed before the ticket appears never counts.
-  Type only after the ticket appears: characters typed earlier without Enter can stay in
+  Anything else, or no answer before the plan expires, is declined. A `yes` typed before the
+  ticket appears never counts. Type only after the ticket appears: characters typed earlier without Enter can stay in
   the console's line and be sent by your next Enter.
 - **Heartbeat.** `journal\state\run_day.heartbeat.json` is rewritten at least every 30 seconds,
   with the phase and the day's counts. A stale heartbeat means run_day stopped.
@@ -154,8 +154,8 @@ the next ticket waits for your `yes` in the console, even in a run that started 
 (A config that cannot be read at that moment approves nothing; its journal entry is a
 `declined` with `"approval_mode": "auto_paper"`, never a human's no.)
 
-**Stop all new entries:** `"trading_enabled": false`, the kill switch, works in both modes
-from the next ticket. See "Stop everything" in the checklist below.
+**Stop all new entries:** `"trading_enabled": false`, the kill switch, works in both modes,
+on the ticket showing now too: it is refused at the re-check after the answer. See "Stop everything" in the checklist below.
 
 ## The paper account is dedicated to this project
 
@@ -408,7 +408,8 @@ Start the UI and keep **http://127.0.0.1:8765/#/live** open:
 
 1. **Stop new orders:** set `"trading_enabled": false` in `config\limits.json`. risk_check
    then refuses every order, from the next decision on and at the send. This one edit also
-   stops `auto_paper`: a refused order is never answered. To keep trading but approve by hand
+   stops `auto_paper`: a new decision's order is refused before any answer, and a ticket
+   already showing is answered but refused at the re-check. No order is approved. To keep trading but approve by hand
    again, set `"approval_mode": "manual"` instead.
 2. **Stop run_day:** press Ctrl+C in its window, or End the task in Task Scheduler. Ctrl+C
    lets it make a last reconcile pass and alert if anything is still open. A stopped run_day

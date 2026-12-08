@@ -179,7 +179,7 @@ def test_run_day_refuses_auto_paper_with_paper_false(tmp_path, monkeypatch):
     assert not (tmp_path / "state").exists()  # refused before the lock and the budget
 
 
-def test_run_day_refuses_auto_paper_with_a_live_flag(tmp_path, monkeypatch):
+def test_run_day_refuses_a_live_flag_in_auto_paper(tmp_path, monkeypatch):
     day, clock, dec, out = make_day(tmp_path, monkeypatch, universe=["SA"])
     day.live = True
     assert rd.run_day(day, limits=AUTO) == rd.REFUSED
@@ -193,7 +193,8 @@ def test_run_day_refuses_a_live_flag_in_manual_too(tmp_path, monkeypatch):
     day.live = True
     assert rd.run_day(day, limits=MANUAL) == rd.REFUSED
     assert out[-1] == "refused: run_day is paper only and never runs with a live flag"
-    assert dec.calls == [] and not (tmp_path / "state").exists()
+    assert dec.calls == [] and not (tmp_path / "j.jsonl").exists()
+    assert not (tmp_path / "state").exists()
 
 
 def test_main_refuses_a_live_flag_before_anything_is_built(tmp_path, monkeypatch, capsys):
@@ -582,11 +583,22 @@ def test_the_kill_switch_edited_in_the_file_after_the_ticket_stops_it(tmp_path, 
 
 
 def test_a_run_started_in_manual_never_auto_approves(tmp_path, monkeypatch):
-    """Started in manual, then the file says auto_paper mid-day: run_day still passes no
-    approver, so every ticket goes to the human."""
-    rec = Recording()
+    """Started in manual, then limits.json says auto_paper before the first decision: every
+    loader reads the edited file, and run_day still passes no approver."""
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir()
+    monkeypatch.setattr(tc, "CONFIG_DIR", cfg_dir)
+    (cfg_dir / "limits.json").write_text(json.dumps(EXAMPLE_LIMITS), encoding="utf-8")
+
+    class Edits(Recording):
+        def __call__(self, symbol, **kw):
+            (cfg_dir / "limits.json").write_text(
+                json.dumps({**EXAMPLE_LIMITS, "approval_mode": "auto_paper"}), encoding="utf-8")
+            assert of.load_checked_limits().approval_mode == "auto_paper"  # the edit is seen
+            return super().__call__(symbol, **kw)
+
+    rec = Edits()
     day, clock, dec, out = make_day(tmp_path, monkeypatch, universe=["SA", "SB"],
                                     decisions=rec)
-    monkeypatch.setattr(of, "load_checked_limits", lambda *a, **k: AUTO)
-    assert rd.run_day(day, limits=MANUAL) == rd.OK
-    assert rec.approvers and all(a is None for a in rec.approvers)
+    assert rd.run_day(day) == rd.OK  # started from the file, in manual
+    assert len(rec.approvers) >= 2 and all(a is None for a in rec.approvers)
