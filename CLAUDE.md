@@ -65,6 +65,21 @@ checks it against hard risk limits, and asks a human before anything reaches a
    session must never start `run_day`, or create or change its scheduled task, under
    this exception.
 
+   **Alpaca market data (Algo Trader Plus, #271).** Ivan subscribes to Alpaca's Algo
+   Trader Plus plan: real-time SIP market data for a flat monthly fee, with no per-call
+   charge. Requests on that plan are approved without a daily cap: snapshots, bars,
+   quotes and trades on the `sip` (or `iex`) feed. They are approved for
+   `pipeline.run_day` and the decision path it runs, and for the read-only tools Ivan
+   runs (`pipeline.check_sip`, `pipeline.scan_replay`, `pipeline.universe_check`,
+   `pipeline.probe_broker`).
+   - This approval covers Alpaca market data only. It never covers another paid source
+     and never raises a cap. It never lets a Claude Code session start `run_day` or make
+     market-data requests that Ivan did not ask for in that session.
+   - If the plan's pricing becomes per-call, this approval ends.
+   - The data is licensed for Ivan's personal, non-professional use. Real SIP replies are
+     never committed to this public repository, and test fixtures are small synthetic
+     data shaped like the real replies.
+
 ## Layout
 
 ```
