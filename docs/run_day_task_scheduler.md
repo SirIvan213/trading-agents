@@ -13,7 +13,8 @@ time on the same dates, so 6:30 AM Pacific is always 9:30 AM New York.
 1. Copy `config\run_day.example.json` to `config\run_day.json` and set `universe` to your
    symbols. Leave the caps as they are: a cap above CLAUDE.md's value is refused, and raising
    one needs Ivan's explicit approval.
-2. Check `config\limits.json` has `"paper": true` (run_day refuses otherwise).
+2. Check `config\limits.json` has `"paper": true` (run_day refuses otherwise), and
+   `"market_data_feed": "sip"` (or no such key, which means `sip`). See "Market data feed".
 3. Check `.env` has the keys (`ANTHROPIC_API_KEY`, Alpaca, FMP, Alpha Vantage, SEC user agent;
    see `.env.example`).
 4. Dry run from a terminal in the repo folder. It prints the day's plan and calls nothing:
@@ -21,6 +22,37 @@ time on the same dates, so 6:30 AM Pacific is always 9:30 AM New York.
    ```
    .venv\Scripts\python.exe -m pipeline.run_day
    ```
+
+## Market data feed
+
+`market_data_feed` in `config\limits.json` chooses the Alpaca market data that run_day, the
+analysts and the probe read: the scan's snapshots, the order's live quote (which sets the
+slippage allowance and the entry limit), and the bars behind the stops and targets.
+
+- `"sip"` (the default): the consolidated tape, real time, from the Algo Trader Plus
+  subscription (flat fee, no per-call charge). The paper keys must be ones generated after
+  subscribing.
+- `"iex"`: the IEX exchange alone, free. Still allowed, but its volume is a few percent of the
+  tape and its quotes are wider.
+
+run_day reads the setting once, at start. A change takes effect at the next run.
+
+If Alpaca refuses SIP (the subscription lapsed, or the keys are not entitled to it), nothing
+falls back to IEX. The scan finds no candidates, any order is refused for having no quote, and
+run_day raises one alert saying the SIP subscription may have lapsed. To check the keys, run
+this during market hours. It makes one free request and prints only whether SIP was allowed
+and how old the quote is:
+
+```
+.venv\Scripts\python.exe -m pipeline.check_sip
+```
+
+Exit 0 means real-time SIP. Exit 5 means refused. Exit 4 means allowed but real time not
+confirmed (outside the session, or a delayed quote).
+
+Every `run_day_scan` journal entry records the `feed` it read and, per criterion, how many
+symbols failed it (`rejected_by_reason`), and how many failed that criterion alone
+(`only_failure`). A day with no candidates says why there.
 
 ## Keep the PC awake
 
@@ -277,11 +309,12 @@ Task Scheduler shows the last exit code as "Last Run Result" (0x0, 0x2 ...).
 **The day before**
 
 1. `config\limits.json`: `"paper": true` and `"trading_enabled": true`. run_day refuses
-   without `paper: true`.
+   without `paper: true`. `"market_data_feed"` is `"sip"` or absent (absent means `sip`).
 2. `config\run_day.json`: `universe` is your list (check it with
    `python -m pipeline.universe_check`), and the caps are unchanged.
 3. `.env` has the Alpaca **paper** keys, plus Anthropic, FMP, Alpha Vantage and the SEC user
-   agent.
+   agent. The Alpaca keys are the ones generated after subscribing to Algo Trader Plus, and
+   the subscription is active in the Alpaca dashboard.
 4. The Task Scheduler task (above):
    - **Run only when user is logged on**, so you see the console;
    - arguments `-m pipeline.run_day --scheduled --send`;
@@ -301,7 +334,12 @@ Task Scheduler shows the last exit code as "Last Run Result" (0x0, 0x2 ...).
 .venv\Scripts\python.exe -m pipeline.reconcile --check   # sees the account, would do nothing
 .venv\Scripts\python.exe -m pipeline.flatten --check     # today's flat-by; --now would do nothing
 .venv\Scripts\python.exe -m pipeline.run_day             # dry run: the day's plan, calls nothing
+.venv\Scripts\python.exe -m pipeline.check_sip           # "SIP: allowed" (exit 4 before 9:30 ET)
 ```
+
+Right after the open (6:30 AM Pacific), run `python -m pipeline.check_sip` once more. It must
+say `real time: yes` (exit 0). Exit 5 (refused) means the scan will find nothing today: check
+the subscription and the keys in the Alpaca dashboard.
 
 Start the UI and keep **http://127.0.0.1:8765/#/live** open:
 `.venv\Scripts\python.exe -m ui.api` (it only reads, and calls nothing; see `ui/README.md`).
@@ -313,6 +351,13 @@ Start the UI and keep **http://127.0.0.1:8765/#/live** open:
   declined.
 - **An ALERT line** in the console (also a `run_day_alert` or `reconcile_alert` in the
   journal, and on the Live page) needs a look.
+- **"the SIP subscription may have lapsed"**: Alpaca refused SIP. Nothing trades today on
+  SIP: the scan is empty and orders are refused. Check the subscription in the Alpaca
+  dashboard and run `python -m pipeline.check_sip`. Switching to `"iex"` is your decision; it
+  takes effect only when run_day starts again.
+- **No candidates all day**: the latest `run_day_scan` entries in the journal show the feed and
+  which criteria rejected the symbols (`rejected_by_reason`, and `only_failure` for near
+  misses).
 - **A block** stops every new entry. Run `python -m journal.resolve` to see it, then check
   the Alpaca paper dashboard and fix the cause (cancel the stray order, close the position).
   Then resolve it with a note:

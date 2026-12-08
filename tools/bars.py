@@ -13,7 +13,8 @@ from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from tools.config import MARKET_CLOSE, MARKET_OPEN
+from tools.config import DEFAULT_MARKET_DATA_FEED, MARKET_CLOSE, MARKET_OPEN
+from tools.feed import check_request_feed
 from tools.http import get_json
 from tools.market_calendar import CalendarError, session_hours
 
@@ -314,14 +315,17 @@ def fetch_bars(
     start: datetime,
     end: datetime,
     timeframe: str = "1Min",
-    feed: str = "iex",
+    feed: str = DEFAULT_MARKET_DATA_FEED,
     opener: Callable | None = None,
 ) -> dict:
     """Fetch bars from Alpaca (the only network code), following pagination.
 
+    `feed` is the market-data feed (tools.feed.REQUEST_FEEDS; ValueError otherwise, #21). The
+    live callers pass limits.market_data_feed through pipeline.data.LiveData (#271).
     Keys come from ALPACA_API_KEY / ALPACA_SECRET_KEY; RuntimeError if missing.
     Returns {"bars": [...], "symbol": symbol, "next_page_token": None}.
     """
+    check_request_feed(feed)
     key = os.environ.get("ALPACA_API_KEY")
     secret = os.environ.get("ALPACA_SECRET_KEY")
     if not key or not secret:

@@ -8,6 +8,7 @@ from typing import Protocol
 from pipeline.events import AvCalendarCache, FmpCalendarCache
 from pipeline.market import NY, ny_today
 from tools.bars import fetch_bars
+from tools.config import MARKET_DATA_FEEDS, load_limits
 from tools.earnings import cik_for_symbol, fetch_company_facts
 from tools.halt_feed import HaltFeedCache
 from tools.listing import fetch_asset, parse_asset
@@ -74,12 +75,27 @@ class HaltData(Protocol):
         ...
 
 
+def configured_feed() -> str:
+    """limits.market_data_feed from config/limits.json (#271). ValueError for an invalid limits
+    config: no feed is guessed."""
+    return load_limits().market_data_feed
+
+
 class LiveData:
-    """Live MarketData + NewsData + FilingsData + EarningsData over the tools/ fetchers."""
+    """Live MarketData + NewsData + FilingsData + EarningsData over the tools/ fetchers.
+
+    `feed` (#271) is the Alpaca market-data feed for every snapshot (the scan, the order-time
+    quote, the analysts' scan tool) and every bars request (the analysts, plan_exit). Without
+    one, limits.market_data_feed is read once, here; the object never changes feed, and never
+    falls back to another one when a request is refused."""
 
     def __init__(self, calendar_cache: FmpCalendarCache | None = None,
                  halt_cache: HaltFeedCache | None = None,
-                 av_cache: AvCalendarCache | None = None) -> None:
+                 av_cache: AvCalendarCache | None = None, *, feed: str | None = None) -> None:
+        feed = configured_feed() if feed is None else feed
+        if feed not in MARKET_DATA_FEEDS:
+            raise ValueError(f"feed must be one of {', '.join(MARKET_DATA_FEEDS)}, got {feed!r}")
+        self.feed: str = feed
         self._cik_map: dict[str, str] | None = None
         self._lock = threading.Lock()  # analysts run in threads; fetch the map once
         self._calendar = calendar_cache or FmpCalendarCache()
@@ -95,10 +111,10 @@ class LiveData:
         return cik_for_symbol(symbol, cik_map)
 
     def bars(self, symbol: str, start: datetime, end: datetime) -> dict:
-        return fetch_bars(symbol, start, end)
+        return fetch_bars(symbol, start, end, feed=self.feed)
 
     def snapshots(self, symbols: list[str]) -> dict:
-        return fetch_snapshots(symbols)
+        return fetch_snapshots(symbols, feed=self.feed)
 
     def news(self, symbols: list[str], start: datetime, end: datetime) -> dict:
         return fetch_news(symbols, start, end)

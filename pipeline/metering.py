@@ -151,10 +151,12 @@ def metered_fetch(budget: DailyBudget, source: str, fetch: Callable[..., Any]) -
     return counted
 
 
-def metered_live_data(budget: DailyBudget, cache_dir: Any = None) -> Any:
+def metered_live_data(budget: DailyBudget, cache_dir: Any = None, *,
+                      feed: str | None = None) -> Any:
     """pipeline.data.LiveData whose FMP and Alpha Vantage calendar caches count every request
     in `budget` first. The caches keep a valid calendar on disk for the day (reused, never
-    fetched again). Without `cache_dir`, the usual journal/cache/."""
+    fetched again). Without `cache_dir`, the usual journal/cache/. `feed`: the market-data
+    feed (#271); None reads limits.market_data_feed."""
     from pipeline.data import LiveData
     from pipeline.events import CACHE_DIR, AvCalendarCache, FmpCalendarCache
     from tools.earnings_calendar import (
@@ -167,5 +169,6 @@ def metered_live_data(budget: DailyBudget, cache_dir: Any = None) -> Any:
             where, fetch=metered_fetch(budget, "fmp", fetch_fmp_earnings_calendar)),
         av_cache=AvCalendarCache(
             where, fetch=metered_fetch(budget, "av", fetch_av_earnings_calendar_typed)),
+        feed=feed,
     )
 

@@ -392,7 +392,7 @@ def snap(ap, bp, age_s=1):
     ({"SPY": None}, False),
 ], ids=["fresh", "stale", "crossed", "penny", "bool", "text", "empty", "none"])
 def test_live_quote_must_be_fresh_uncrossed_and_at_least_a_dollar(monkeypatch, reply, ok):
-    monkeypatch.setattr(pb, "fetch_snapshots", lambda symbols: reply)
+    monkeypatch.setattr(pb, "fetch_snapshots", lambda symbols, *, feed: reply)
     if ok:
         assert pb.live_quote("SPY", now=lambda: NOW_UTC) == D("600.01")
     else:

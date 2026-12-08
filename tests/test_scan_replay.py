@@ -31,8 +31,8 @@ import pytest
 import pipeline.run_day as run_day
 import pipeline.scan_replay as sr
 from pipeline.data import LiveData
-from tools.config import load_limits
-from tools.scan import ScanCriteria, fetch_snapshots, scan
+from tools.config import MARKET_DATA_FEEDS, load_limits
+from tools.scan import ScanCriteria, scan
 
 NY = ZoneInfo("America/New_York")
 ROOT = Path(__file__).resolve().parent.parent
@@ -91,10 +91,11 @@ def _sym(report, sym):
 
 # --- the replay reads what the live scan reads ---------------------------------------------
 
-def test_feed_is_the_live_scans_feed():
-    assert inspect.signature(fetch_snapshots).parameters["feed"].default == sr.FEED
-    # LiveData passes no feed, so the default above is the one run_day reads
-    assert "fetch_snapshots(symbols)" in inspect.getsource(LiveData.snapshots)
+def test_replay_feeds_cover_the_configurable_live_feeds():
+    # #271: run_day's scan reads limits.market_data_feed (LiveData passes it); the replay's
+    # main rows are IEX and --compare-sip adds SIP, so either configured feed is replayed
+    assert sr.FEED == "iex" and set(sr.FEEDS) == set(MARKET_DATA_FEEDS)
+    assert "fetch_snapshots(symbols, feed=self.feed)" in inspect.getsource(LiveData.snapshots)
 
 
 def test_criteria_are_run_days():
@@ -782,7 +783,7 @@ def test_render_compare_sip():
     assert ("spread ratio IEX/SIP over 15 symbol-times: median 2.00x, max 5.00x (GAPR at "
             "09:40); 3 without a usable pair of spreads") in text
     assert "FLAT: IEX 0.50%, SIP 2.50% (IEX - SIP = -2.00)" in text
-    assert "the live scan still reads IEX" in text
+    assert "the live scan reads limits.market_data_feed (SIP by default" in text
 
 
 def test_main_compare_sip(capsys):

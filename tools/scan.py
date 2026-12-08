@@ -14,7 +14,8 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from tools.config import Limits
+from tools.config import DEFAULT_MARKET_DATA_FEED, Limits
+from tools.feed import check_request_feed
 from tools.http import get_json
 from tools.listing import listing_problem
 from tools.symbols import SYMBOL_RE as _SHARED_SYMBOL_RE
@@ -41,7 +42,8 @@ class ScanCriteria:
     direction: str = "up"  # "up" (long-only phase) or "both"
     # Staleness (#12): with `now`, a latestTrade or latestQuote older than this is rejected,
     # so a halted stock cannot look like a live gap. 120 s catches a 5-minute LULD halt
-    # within two minutes; liquid names on the IEX feed trade and quote far more often.
+    # within two minutes; liquid names trade and quote far more often (tuned on IEX; SIP
+    # prints more often still, #268).
     max_quote_age_s: int = 120
 
     def __post_init__(self) -> None:
@@ -104,12 +106,18 @@ def _criteria_dict(c: ScanCriteria) -> dict:
     }
 
 
-def fetch_snapshots(symbols: list[str], feed: str = "iex", opener: Callable | None = None) -> dict:
+def fetch_snapshots(symbols: list[str], feed: str = DEFAULT_MARKET_DATA_FEED,
+                    opener: Callable | None = None) -> dict:
     """Fetch Alpaca snapshots for `symbols` (100 per request). Returns {symbol: snapshot|None}.
 
+    `feed` is the market-data feed (tools.feed.REQUEST_FEEDS; the live callers pass
+    limits.market_data_feed through pipeline.data.LiveData, #271). A refused feed (HTTP 403 on
+    SIP without the subscription) raises RuntimeError like any failed request: never a
+    fallback to another feed.
     Keys come from ALPACA_API_KEY / ALPACA_SECRET_KEY; RuntimeError if missing.
-    ValueError on an invalid symbol.
+    ValueError on an invalid symbol or feed (#21).
     """
+    check_request_feed(feed)
     key = os.environ.get("ALPACA_API_KEY")
     secret = os.environ.get("ALPACA_SECRET_KEY")
     if not key or not secret:
@@ -211,6 +219,54 @@ def _metrics_unsafe(
         "trade_t": _get(snap.get("latestTrade"), "t"),
         "quote_t": _get(snap.get("latestQuote"), "t"),
     }, ""
+
+
+# Criterion keys for rejection reasons (#212), in a fixed order. reason_key maps every reason
+# scan() can write to one of them; anything unknown is "other".
+REASON_KEYS = ("gap", "volume", "spread", "trade_age", "quote_age", "price", "daily_bar",
+               "listing", "blocked", "reporting", "data", "symbol", "other")
+_REASON_PREFIXES = (
+    ("gap ", "gap"), ("volume ", "volume"), ("spread ", "spread"),
+    ("stale trade", "trade_age"), ("stale quote", "quote_age"), ("price ", "price"),
+    ("stale daily bar", "daily_bar"), ("listing exchange unknown", "listing"),
+    ("listed on ", "listing"), ("blocked symbol", "blocked"),
+    ("quarterly reporting not proven", "reporting"), ("malformed snapshot", "data"),
+    ("null or malformed snapshot", "data"), ("invalid symbol", "symbol"),
+    ("duplicate symbol", "symbol"),
+)
+
+
+def reason_key(reason: str) -> str:
+    """The criterion (one of REASON_KEYS) a scan() rejection reason belongs to. Matches the
+    fixed start of every reason scan() writes; anything else is "other" (a test checks that
+    every reason the scan can write has a key of its own)."""
+    r = str(reason)
+    for prefix, key in _REASON_PREFIXES:
+        if r.startswith(prefix):
+            return key
+    return "other"
+
+
+def rejected_by_reason(rejected: object) -> dict:
+    """Bounded counts of scan()'s `rejected` list for the journal (#212): {"rejected_by_reason":
+    symbols failing each criterion, "only_failure": symbols whose ONLY failed criterion it was
+    (near misses)}. A symbol failing gap and volume counts once in each, so the values can add
+    up to more than the rejections. Keys come only from REASON_KEYS, zeros are left out, and
+    each value is an int no larger than the number of rejections. No reason text is kept."""
+    by: dict[str, int] = {}
+    only: dict[str, int] = {}
+    for item in rejected if isinstance(rejected, list) else []:
+        reasons = item.get("reasons") if isinstance(item, dict) else None
+        keys = {reason_key(r) for r in reasons} if isinstance(reasons, list) else set()
+        keys = keys or {"other"}  # a malformed or empty reasons list is "other" in both counts
+        for k in keys:
+            by[k] = by.get(k, 0) + 1
+        if len(keys) == 1:
+            (k,) = keys
+            only[k] = only.get(k, 0) + 1
+    order = {k: i for i, k in enumerate(REASON_KEYS)}
+    return {"rejected_by_reason": dict(sorted(by.items(), key=lambda kv: order[kv[0]])),
+            "only_failure": dict(sorted(only.items(), key=lambda kv: order[kv[0]]))}
 
 
 def _sort_key(c: dict) -> tuple:
@@ -380,5 +436,6 @@ def scan(
 
 
 __all__ = [
-    "ScanCriteria", "criteria_from_dict", "fetch_snapshots", "scan", "validate_symbols"
+    "REASON_KEYS", "ScanCriteria", "criteria_from_dict", "fetch_snapshots", "reason_key",
+    "rejected_by_reason", "scan", "validate_symbols",
 ]

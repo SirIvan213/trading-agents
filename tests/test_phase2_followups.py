@@ -103,21 +103,21 @@ def test_plan_exit_after_refused_get_bars_still_needs_get_bars():
 def test_alpaca_market_data_passes_arguments_through(monkeypatch):
     seen = {}
 
-    def fb(symbol, start, end):
-        seen["bars"] = (symbol, start, end)
+    def fb(symbol, start, end, *, feed):
+        seen["bars"] = (symbol, start, end, feed)
         return {"bars": ["B"]}
 
-    def fs(symbols):
-        seen["snaps"] = symbols
+    def fs(symbols, *, feed):
+        seen["snaps"] = (symbols, feed)
         return {"X": None}
 
     monkeypatch.setattr(pdata, "fetch_bars", fb)
     monkeypatch.setattr(pdata, "fetch_snapshots", fs)
-    md = pdata.AlpacaMarketData()
+    md = pdata.AlpacaMarketData(feed="iex")
     start = datetime(2026, 11, 3, 4, 0, tzinfo=NY)
     assert md.bars("AAPL", start, NOW) == {"bars": ["B"]}
     assert md.snapshots(["X", "Y"]) == {"X": None}
-    assert seen == {"bars": ("AAPL", start, NOW), "snaps": ["X", "Y"]}
+    assert seen == {"bars": ("AAPL", start, NOW, "iex"), "snaps": (["X", "Y"], "iex")}
 
 
 def test_session_window():

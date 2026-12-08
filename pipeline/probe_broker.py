@@ -30,8 +30,9 @@ position, and checks the account is flat in that symbol. It prints a report (and
 as JSON with --out; Alpaca's raw replies, account number redacted, with --raw-out).
 
 This is a manual test tool, not the decision path: its 1-share probe order is not an
-agent's plan and does not go through risk_check. Paper only; Alpaca paper calls and the IEX
-quote are free.
+agent's plan and does not go through risk_check. Paper only; Alpaca paper calls are free, and
+its one quote comes from the configured market-data feed (limits.market_data_feed, #271: SIP
+on the flat-fee Algo Trader Plus plan by default).
 
 Exit codes: 0 every step ran without an error and the account is flat; 4 flat, but the run
 stopped early, the entry never filled, or any step or cleanup call errored (incomplete: the
@@ -71,6 +72,7 @@ from tools.broker import (
     is_close_order,
 )
 from tools.config import load_limits
+from tools.feed import sip_refusal
 from tools.http import _default_open
 from tools.scan import fetch_snapshots, validate_symbols
 
@@ -420,9 +422,18 @@ class Probe:
         return flat
 
 
-def live_quote(symbol: str, now: Callable[[], datetime] = lambda: datetime.now(UTC)) -> Decimal:
-    """The symbol's live IEX ask: fresh (MAX_QUOTE_AGE), at or above the bid, at least $1."""
-    snap = fetch_snapshots([symbol]).get(symbol) or {}
+def live_quote(symbol: str, now: Callable[[], datetime] = lambda: datetime.now(UTC), *,
+               feed: str | None = None) -> Decimal:
+    """The symbol's live ask on the configured market-data feed (limits.market_data_feed, #271;
+    `feed` overrides): fresh (MAX_QUOTE_AGE), at or above the bid, at least $1. A refused feed
+    is a BrokerError (no fallback to another feed)."""
+    feed = load_limits().market_data_feed if feed is None else feed
+    try:
+        snaps = fetch_snapshots([symbol], feed=feed)
+    except RuntimeError as exc:
+        lapse = sip_refusal(exc, feed)
+        raise BrokerError(lapse or f"no live quote for {symbol} ({exc})") from None
+    snap = snaps.get(symbol) or {}
     q = snap.get("latestQuote") or {}
     try:
         ask, bid = Decimal(str(q["ap"])), Decimal(str(q["bp"]))

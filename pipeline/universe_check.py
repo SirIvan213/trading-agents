@@ -267,7 +267,7 @@ def main(argv: list[str] | None = None, *, data: Any = None, fetch_daily: Any = 
                   file=sys.stderr)
             return REFUSED
         from pipeline.data import LiveData  # only listing, submissions and the CIK map run
-        data = LiveData()
+        data = LiveData(feed=args.feed)  # explicit: no limits read (#271)
     fetch_daily = fetch_daily or live_fetch_daily
     clock = now or datetime.now(NY)
     rows = [check_symbol(data, fetch_daily, s, clock, args.feed) for s in symbols]

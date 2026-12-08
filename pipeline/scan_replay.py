@@ -13,13 +13,17 @@ adds, per time, how many symbols pass each criterion on IEX and on SIP and how m
 candidates each would give; the median and max IEX/SIP spread ratio; and every symbol whose
 two gaps differ by more than 0.5 points. Free: SIP history older than 15 minutes is in the
 free plan, so every SIP request ends at least SIP_DELAY (16 min) before now, and a time less
-than that ago is refused. It is a comparison only: the live scan still reads IEX (real-time
-SIP is a paid plan).
+than that ago is refused. It is a comparison only.
+
+Feeds: the replay's main rows are IEX. Since #271 the live scan reads limits.market_data_feed
+(SIP by default, on the flat-fee Algo Trader Plus plan), so with the default config it is the
+--compare-sip side that shows what run_day's scan reads.
 
 Only Ivan runs it. READ-ONLY and FREE data only (CLAUDE.md rule 6): Alpaca market data on the
-IEX feed, the feed the live scan reads (daily bars, minute bars, historical trades and quotes),
-and Alpaca's asset endpoint for the listing check. No Claude, FMP, Alpha Vantage or SEC call,
-no broker, no order, and nothing is written (no journal, no state, no config).
+IEX feed (daily bars, minute bars, historical trades and quotes), SIP history with
+--compare-sip, and Alpaca's asset endpoint for the listing check. No Claude, FMP, Alpha
+Vantage or SEC call, no broker, no order, and nothing is written (no journal, no state, no
+config).
 
 For each symbol in config/run_day.json (or --symbols) and each time (default 09:40, 10:30,
 12:00, 14:00, 15:20 ET), it rebuilds the snapshot the live scan would have read at that time
@@ -89,14 +93,14 @@ from tools.config import load_limits
 from tools.http import get_json
 from tools.listing import fetch_asset
 from tools.market_calendar import CalendarError, session_hours
-from tools.scan import ScanCriteria, _metrics, _ts
+from tools.scan import REASON_KEYS, ScanCriteria, _metrics, _ts, reason_key
 from tools.symbols import validate_symbols
 
 NY = ZoneInfo("America/New_York")
 OK, REFUSED, INCOMPLETE = 0, 2, 4
 
-# The live scan's feed: tools.scan.fetch_snapshots' default, which pipeline.data.LiveData uses
-# (a test keeps the two equal).
+# The replay's main feed. run_day's live scan reads limits.market_data_feed (#271; SIP by
+# default), which --compare-sip replays beside it.
 FEED = "iex"
 SIP = "sip"
 FEEDS = (FEED, SIP)
@@ -116,35 +120,15 @@ AFTER_CLOSE = timedelta(minutes=15)  # run_day may still be finishing just after
 MIN_INTERVAL_S = 0.35  # between requests: about 170 a minute, under the free plan's 200
 RETRY_WAIT_S = 10.0  # one retry after an HTTP 429
 
-# Criterion keys, in the order the report lists them (also the tie-break for "most often").
-CRITERIA = ("gap", "volume", "spread", "trade_age", "quote_age", "price", "daily_bar",
-            "listing", "blocked", "reporting", "data", "symbol", "other")
+# Criterion keys, in the order the report lists them (also the tie-break for "most often"):
+# tools.scan's, shared with run_day's rejected_by_reason counts (#212).
+CRITERIA = REASON_KEYS
 LABELS = {"gap": "gap", "volume": "volume", "spread": "spread", "trade_age": "trade age",
           "quote_age": "quote age", "price": "price", "daily_bar": "daily bar",
           "listing": "listing", "blocked": "blocked", "reporting": "reporting",
           "data": "bad data", "symbol": "symbol", "other": "other"}
 
 CANDIDATE, REJECTED, ERROR = "candidate", "rejected", "ERROR"
-
-
-def reason_key(reason: str) -> str:
-    """The criterion a tools.scan rejection reason belongs to (one of CRITERIA). Matches the
-    fixed start of every reason tools.scan writes; anything else is "other" (a test checks that
-    every reason the scan can write has a key of its own)."""
-    r = str(reason)
-    prefixes = (
-        ("gap ", "gap"), ("volume ", "volume"), ("spread ", "spread"),
-        ("stale trade", "trade_age"), ("stale quote", "quote_age"), ("price ", "price"),
-        ("stale daily bar", "daily_bar"), ("listing exchange unknown", "listing"),
-        ("listed on ", "listing"), ("blocked symbol", "blocked"),
-        ("quarterly reporting not proven", "reporting"), ("malformed snapshot", "data"),
-        ("null or malformed snapshot", "data"), ("invalid symbol", "symbol"),
-        ("duplicate symbol", "symbol"),
-    )
-    for prefix, key in prefixes:
-        if r.startswith(prefix):
-            return key
-    return "other"
 
 
 # ------------------------------------------------------------------------------------------
@@ -821,8 +805,8 @@ def _render_sip(s: dict, times: list[str]) -> list[str]:
     else:
         lines.append(f"no symbol's IEX and SIP gaps differ by more than {GAP_DIFF_POINTS} "
                      "points")
-    lines.append("Read-only comparison: the live scan still reads IEX; SIP would need a paid "
-                 "real-time plan.")
+    lines.append("Read-only comparison: the live scan reads limits.market_data_feed (SIP by "
+                 "default, #271).")
     return lines
 
 

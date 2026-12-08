@@ -50,7 +50,7 @@ from code or prompts.
 | Variable | Meaning | Default / allowed values |
 |---|---|---|
 | `ANTHROPIC_API_KEY` | Claude API key | required for billed runs |
-| `ALPACA_API_KEY`, `ALPACA_SECRET_KEY` | Alpaca market data and news | required for live data |
+| `ALPACA_API_KEY`, `ALPACA_SECRET_KEY` | Alpaca market data (feed: `market_data_feed` in `config/limits.json`, default real-time SIP) and news | required for live data |
 | `SEC_USER_AGENT` | identifies you to SEC EDGAR | `"Your Name you@example.com"` |
 | `ALPHA_VANTAGE_API_KEY` | Alpha Vantage earnings calendar, the primary (see below) | required for the event gate |
 | `FMP_API_KEY` | FMP earnings calendar, a block-only secondary (see below) | optional: without it the gate still works |

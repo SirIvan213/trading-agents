@@ -23,6 +23,12 @@ REWARD_MULTIPLES = ("1", "1.5", "2", "2.5", "3")
 MARKET_OPEN = time(9, 30)
 MARKET_CLOSE = time(16, 0)
 
+# Alpaca market-data feeds the config may choose (#271): "sip" is the consolidated tape (the
+# Algo Trader Plus subscription, flat fee), "iex" the IEX venue alone (free). Every live
+# snapshot, quote and bar read follows limits.market_data_feed; there is no silent fallback.
+MARKET_DATA_FEEDS = ("sip", "iex")
+DEFAULT_MARKET_DATA_FEED = "sip"
+
 
 @dataclass(frozen=True)
 class Limits:
@@ -54,7 +60,7 @@ class Limits:
     # re-check. A missing key means true, so existing configs keep working.
     trading_enabled: bool = True
     # Gappy opening ranges (#14): exit_plan refuses an orb setup whose 15-minute opening
-    # range is missing more than this many minutes of bars (thin names on IEX data).
+    # range is missing more than this many minutes of bars (thin names, mostly on IEX data).
     max_or_missing_minutes: int = 3
     # Slippage on market entries (#68): sizing adds max(spread, slippage_pct% of entry, 0.01)
     # per share, from a live quote at most max_order_quote_age_s old (tools/slippage.py).
@@ -66,6 +72,11 @@ class Limits:
     # Open positions at once (#109, Phase 5): risk_check blocks a new entry while this many
     # orders may hold a position (journal/orders.py OrderState.open). A missing key means 1.
     max_open_positions: int = 1
+    # Market-data feed (#271) for the scan snapshots, the order-time quote (which feeds the
+    # slippage allowance and the entry limit), the bars behind the analysts and plan_exit, the
+    # analysts' scan tool and the broker probe. One of MARKET_DATA_FEEDS; a missing key means
+    # DEFAULT_MARKET_DATA_FEED.
+    market_data_feed: str = DEFAULT_MARKET_DATA_FEED
 
 
 def _hhmm(s: str) -> time:
@@ -189,6 +200,10 @@ def validate_limits(limits: Limits) -> None:
     n = limits.max_trades_per_day
     if isinstance(n, bool) or not isinstance(n, int) or n < 1:
         problems.append(f"max_trades_per_day must be an integer of at least 1, got {n!r}")
+    feed = limits.market_data_feed
+    if not isinstance(feed, str) or feed not in MARKET_DATA_FEEDS:
+        problems.append(
+            f"market_data_feed must be one of {', '.join(MARKET_DATA_FEEDS)}, got {feed!r}")
     m = limits.max_open_positions
     if isinstance(m, bool) or not isinstance(m, int) or m < 1:
         problems.append(f"max_open_positions must be an integer of at least 1, got {m!r}")
@@ -302,6 +317,7 @@ def limits_from_dict(d: dict) -> Limits:
         min_risk_pct=_dec(d, "min_risk_pct", "0.25"),
         max_order_quote_age_s=_whole(d.get("max_order_quote_age_s", 15), "max_order_quote_age_s"),
         max_open_positions=_whole(d.get("max_open_positions", 1), "max_open_positions"),
+        market_data_feed=d.get("market_data_feed", DEFAULT_MARKET_DATA_FEED),
     )
     validate_limits(limits)
     return limits
