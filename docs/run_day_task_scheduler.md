@@ -122,7 +122,82 @@ as "approved, not sent".
   tokens, FMP requests, Alpha Vantage calls). Never edit or delete it: a budget file that is
   missing or unreadable after the day started closes the day (no more decisions).
 - **Alerts.** An `ALERT:` line in the console and a `run_day_alert` entry in the journal
-  (`reconcile_alert` for the reconciler's). Desktop notifications are a follow-up.
+  (`reconcile_alert` for the reconciler's), and a phone notification when it is set up (see
+  "Phone notifications").
+
+## Phone notifications
+
+run_day can send notifications to your phone through [ntfy](https://ntfy.sh). It is free and
+needs no account. Notifications are best effort: a background thread sends them, and nothing
+that trades waits for it. A slow, failing or unreachable ntfy never delays or changes a
+decision, an approval, the reconciler or the flat-by. A failed send is logged in the console
+and dropped, with no retry.
+
+**Setup (once)**
+
+1. Install the ntfy app on your phone (Android or iOS).
+2. Make a long random topic name. Anyone who knows it can read your notifications, so treat
+   it like a password. For example, in PowerShell:
+
+   ```
+   -join ((48..57) + (65..90) + (97..122) | Get-Random -Count 32 | ForEach-Object {[char]$_})
+   ```
+
+   It must be 20 to 64 characters, using only letters, digits, `_` and `-`. A shorter topic,
+   or one with other characters, is refused and notifications stay off.
+3. In the app, subscribe to that topic on the default server (`ntfy.sh`).
+4. Put the topic in `.env` (never in a config file, a commit or a chat):
+
+   ```
+   NTFY_TOPIC=your-long-random-topic
+   ```
+
+5. Send a test message from a terminal in the repo folder:
+
+   ```
+   .venv\Scripts\python.exe -m pipeline.notify --test
+   ```
+
+   Exit code 0 means it was sent; check the phone. 1 means the send failed (the reason is
+   printed, never the topic). 2 means `NTFY_TOPIC` is missing or refused.
+
+When run_day starts it prints `phone notifications on (ntfy)`, or why they are off. No topic,
+or a refused one, never stops the day.
+
+**What is sent**
+
+- **High priority** for every alert, the ones the console shows with `ALERT:`. These include:
+  - any reconcile block;
+  - a held day;
+  - a refused SIP request;
+  - run_day exiting with a position or an order still open;
+  - a journal entry that cannot be written;
+  - a refusal to start.
+
+  Alerts that say **MANUAL ACTION NEEDED** are sent as **urgent**.
+- **Normal priority** for:
+  - each BUY ticket when it is asked (manual mode), with its answer deadline;
+  - each ticket's answer: approved by `ivan` or by `auto_paper` with the order's quantity,
+    limit, stop and target, or declined, or refused at the re-check;
+  - fills;
+  - closes, with their realized P&L.
+- **The daily summary** when run_day ends:
+  - decisions;
+  - BUY, PASS and skip counts;
+  - trades;
+  - the realized P&L of each closed trade and their total;
+  - tokens used;
+  - open blocks.
+
+An alert repeated every reconcile pass is sent at most once every 5 minutes. The console and
+the journal still show every repeat. Messages never contain keys, the topic, account numbers,
+order ids or file paths: those are removed before sending. For the full ticket, approve in
+the console as usual. The phone only tells you a ticket is waiting.
+
+**What it cannot tell you.** run_day cannot report its own death: if the process is killed or
+the PC sleeps, no notification comes. Watch the heartbeat (above) or the UI's Live page. A
+separate watchdog, run on its own timer, that notifies when the heartbeat is stale during
+market hours, is planned for the server setup.
 
 ## Automatic approval on paper (`auto_paper`)
 
@@ -359,7 +434,9 @@ Task Scheduler shows the last exit code as "Last Run Result" (0x0, 0x2 ...).
 
    Optionally, add the backstop task.
 5. The PC is plugged in, set never to sleep, and you are signed in.
-6. In the Alpaca paper dashboard, there is no position and no open order. The account belongs
+6. Optional: phone notifications (see "Phone notifications"). `python -m pipeline.notify
+   --test` reaches your phone.
+7. In the Alpaca paper dashboard, there is no position and no open order. The account belongs
    to this project alone.
 
 **Before the open** (in a terminal in the repo folder)
@@ -385,7 +462,7 @@ Start the UI and keep **http://127.0.0.1:8765/#/live** open:
   it and type `yes` and Enter before the deadline it shows. Anything else, or no answer, is
   declined. In `auto_paper` the tickets are answered for you; they still appear in the console.
 - **An ALERT line** in the console (also a `run_day_alert` or `reconcile_alert` in the
-  journal, and on the Live page) needs a look.
+  journal, on the Live page, and on your phone if notifications are set up) needs a look.
 - **"the SIP subscription may have lapsed"**: Alpaca refused SIP. Nothing trades today on
   SIP: the scan is empty and orders are refused. Check the subscription in the Alpaca
   dashboard and run `python -m pipeline.check_sip`. Switching to `"iex"` is your decision; it
