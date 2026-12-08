@@ -33,7 +33,10 @@ checks it against hard risk limits, and asks a human before anything reaches a
    Ivan's explicit approval in this session.** Tests and checks use fakes with
    the network blocked.
 
-   **The one standing exception (Phase 5, #156):** the Claude, FMP and Alpha Vantage
+   **Standing approvals.** There are two: `run_day`'s capped calls, and Alpaca's
+   flat-fee market data.
+
+   **`run_day`'s capped calls (Phase 5, #156):** the Claude, FMP and Alpha Vantage
    calls made by `pipeline.run_day` are pre-approved, but only when all of these hold:
    - Windows Task Scheduler launched it, from the task Ivan set up;
    - `paper` is `true`;
@@ -60,18 +63,19 @@ checks it against hard risk limits, and asks a human before anything reaches a
    `risk_check` blocks every new entry for the rest of the day.
    Nothing carries over between days, and the run never raises a cap.
 
-   Nothing else is covered: smoke scripts, ad hoc or manual runs, new paid sources
-   and raising a cap still need Ivan's explicit approval each time. A Claude Code
-   session must never start `run_day`, or create or change its scheduled task, under
-   this exception.
+   Nothing else is covered by this approval: smoke scripts, ad hoc or manual runs, new
+   paid sources and raising a cap still need Ivan's explicit approval each time. A
+   Claude Code session must never start `run_day`, or create or change its scheduled
+   task, under this approval.
 
    **Alpaca market data (Algo Trader Plus, #271).** Ivan subscribes to Alpaca's Algo
    Trader Plus plan: real-time SIP market data for a flat monthly fee, with no per-call
    charge. Requests on that plan are approved without a daily cap: snapshots, bars,
    quotes and trades on the `sip` (or `iex`) feed. They are approved for
-   `pipeline.run_day` and the decision path it runs, and for the read-only tools Ivan
-   runs (`pipeline.check_sip`, `pipeline.scan_replay`, `pipeline.universe_check`,
-   `pipeline.probe_broker`).
+   `pipeline.run_day` and the decision path it runs, for the read-only tools Ivan runs
+   (`pipeline.check_sip`, `pipeline.scan_replay`, `pipeline.universe_check`), and for
+   the market-data requests of `pipeline.probe_broker`. The probe's `--live` paper
+   orders are not covered by this approval and stay under the normal rules.
    - This approval covers Alpaca market data only. It never covers another paid source
      and never raises a cap. It never lets a Claude Code session start `run_day` or make
      market-data requests that Ivan did not ask for in that session.

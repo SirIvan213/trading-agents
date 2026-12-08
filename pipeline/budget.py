@@ -1,6 +1,6 @@
 """run_day's config and its daily budget: the four caps of CLAUDE.md rule 6 (#156, #157).
 
-The standing exception in CLAUDE.md rule 6 pre-approves run_day's Claude, FMP and Alpha
+The run_day standing approval in CLAUDE.md rule 6 pre-approves its Claude, FMP and Alpha
 Vantage calls only while all four daily caps are enforced in code:
 
   - at most 10 decisions per New York day, counted when a decision starts;
