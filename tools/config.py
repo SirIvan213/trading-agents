@@ -29,6 +29,13 @@ MARKET_CLOSE = time(16, 0)
 MARKET_DATA_FEEDS = ("sip", "iex")
 DEFAULT_MARKET_DATA_FEED = "sip"
 
+# Who answers run_day's order tickets (#285): "manual", a human typing yes in the watched
+# terminal (the default), or "auto_paper", run_day itself, on the PAPER account only. Every
+# check after the answer is the same in both modes.
+MANUAL_APPROVAL = "manual"
+AUTO_PAPER_APPROVAL = "auto_paper"
+APPROVAL_MODES = (MANUAL_APPROVAL, AUTO_PAPER_APPROVAL)
+
 
 @dataclass(frozen=True)
 class Limits:
@@ -77,6 +84,9 @@ class Limits:
     # analysts' scan tool and the broker probe. One of MARKET_DATA_FEEDS; a missing key means
     # DEFAULT_MARKET_DATA_FEED.
     market_data_feed: str = DEFAULT_MARKET_DATA_FEED
+    # Who answers run_day's tickets (#285). One of APPROVAL_MODES; a missing key means
+    # "manual". "auto_paper" is valid only with paper true.
+    approval_mode: str = MANUAL_APPROVAL
 
 
 def _hhmm(s: str) -> time:
@@ -204,6 +214,12 @@ def validate_limits(limits: Limits) -> None:
     if not isinstance(feed, str) or feed not in MARKET_DATA_FEEDS:
         problems.append(
             f"market_data_feed must be one of {', '.join(MARKET_DATA_FEEDS)}, got {feed!r}")
+    mode = limits.approval_mode
+    if not isinstance(mode, str) or mode not in APPROVAL_MODES:
+        problems.append(
+            f"approval_mode must be one of {', '.join(APPROVAL_MODES)}, got {mode!r}")
+    elif mode == AUTO_PAPER_APPROVAL and limits.paper is not True:
+        problems.append("approval_mode auto_paper requires paper true")
     m = limits.max_open_positions
     if isinstance(m, bool) or not isinstance(m, int) or m < 1:
         problems.append(f"max_open_positions must be an integer of at least 1, got {m!r}")
@@ -318,6 +334,7 @@ def limits_from_dict(d: dict) -> Limits:
         max_order_quote_age_s=_whole(d.get("max_order_quote_age_s", 15), "max_order_quote_age_s"),
         max_open_positions=_whole(d.get("max_open_positions", 1), "max_open_positions"),
         market_data_feed=d.get("market_data_feed", DEFAULT_MARKET_DATA_FEED),
+        approval_mode=d.get("approval_mode", MANUAL_APPROVAL),
     )
     validate_limits(limits)
     return limits

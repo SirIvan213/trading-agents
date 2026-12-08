@@ -111,10 +111,10 @@ as "approved, not sent".
 
 ## While it runs
 
-- **Approving a ticket.** The console shows each order ticket, rings the bell, and says by
-  when to answer. Type `yes` and Enter to approve. Anything else, or no answer before the
-  plan expires, is declined. A `yes` typed before the ticket appears never counts.
-  Type only after the ticket appears: characters typed earlier without Enter can stay in
+- **Approving a ticket** (`"approval_mode": "manual"`, the default). The console shows each
+  order ticket, rings the bell, and says by when to answer. Type `yes` and Enter to approve.
+  Anything else, or no answer before the plan expires, is declined. A `yes` typed before the
+  ticket appears never counts. Type only after the ticket appears: characters typed earlier without Enter can stay in
   the console's line and be sent by your next Enter.
 - **Heartbeat.** `journal\state\run_day.heartbeat.json` is rewritten at least every 30 seconds,
   with the phase and the day's counts. A stale heartbeat means run_day stopped.
@@ -123,6 +123,39 @@ as "approved, not sent".
   missing or unreadable after the day started closes the day (no more decisions).
 - **Alerts.** An `ALERT:` line in the console and a `run_day_alert` entry in the journal
   (`reconcile_alert` for the reconciler's). Desktop notifications are a follow-up.
+
+## Automatic approval on paper (`auto_paper`)
+
+By default (`"approval_mode": "manual"`) every ticket waits for you to type `yes`. With
+`"approval_mode": "auto_paper"` in `config\limits.json`, run_day answers its own tickets on the
+**paper** account (#285).
+
+**What changes:** only who answers. The console still prints each ticket, followed by
+`auto_paper: yes (no human asked; Alpaca PAPER account only)`. The journal keeps the ticket
+text, and the approved entry records `"approved_by": "auto_paper"` (`"ivan"` when you typed
+yes). The `run_day_start` entry records the mode.
+
+**What does not change:** everything else. That includes the plan expiry and the re-check
+after the answer (event gate, risk_check, quote age, a changed plan), the check before the
+send, every limit and daily cap, the reconciler, its blocks, and the flat-by. A ticket
+refused there is refused the same way in both modes.
+
+**Paper only.** `auto_paper` with `"paper": false` is an invalid limits config, so nothing
+starts. run_day has no `--live` flag; passing one is refused (exit 2) before anything runs,
+in either mode.
+
+**Turn it on:** set `"approval_mode": "auto_paper"` in `config\limits.json` (with
+`"paper": true`). It applies from the next time run_day starts: a run that started in
+`manual` never auto-approves.
+
+**Turn it off:** set `"approval_mode": "manual"`. The limits are read again at every ticket, so
+the next ticket waits for your `yes` in the console, even in a run that started in
+`auto_paper`. Setting it back to `"auto_paper"` in that same run resumes automatic answers.
+(A config that cannot be read at that moment approves nothing; its journal entry is a
+`declined` with `"approval_mode": "auto_paper"`, never a human's no.)
+
+**Stop all new entries:** `"trading_enabled": false`, the kill switch, works in both modes,
+on the ticket showing now too: it is refused at the re-check after the answer. See "Stop everything" in the checklist below.
 
 ## The paper account is dedicated to this project
 
@@ -297,7 +330,7 @@ On a normal day its "Last Run Result" is 0x4 (run_day was watching) or 0x0 (alre
 | Code | Meaning |
 |---|---|
 | 0 | The day ended: the entry window closed, a cap was reached, or there was no session. |
-| 2 | Refused to start: config, a cap, limits, `paper`, or `--send`. |
+| 2 | Refused to start: config, a cap, limits, `paper`, `approval_mode`, `--send`, or an unknown flag such as `--live`. |
 | 3 | Dry run (no `--scheduled`): nothing was called. |
 | 4 | Another run_day is already running. |
 | 5 | Held: an order from an earlier day may still hold a position, the broker holds a position or order no order sent today explains, or the broker could not be checked. A block was written. Nothing was closed. |
@@ -310,6 +343,8 @@ Task Scheduler shows the last exit code as "Last Run Result" (0x0, 0x2 ...).
 
 1. `config\limits.json`: `"paper": true` and `"trading_enabled": true`. run_day refuses
    without `paper: true`. `"market_data_feed"` is `"sip"` or absent (absent means `sip`).
+   `"approval_mode"` is `"manual"` or absent (absent means `manual`): approve the first
+   paper day yourself, and turn on `auto_paper` later if you choose.
 2. `config\run_day.json`: `universe` is your list (check it with
    `python -m pipeline.universe_check`), and the caps are unchanged.
 3. `.env` has the Alpaca **paper** keys, plus Anthropic, FMP, Alpha Vantage and the SEC user
@@ -348,7 +383,7 @@ Start the UI and keep **http://127.0.0.1:8765/#/live** open:
 
 - **Approve** in the run_day console window only. When a ticket appears (with a bell), read
   it and type `yes` and Enter before the deadline it shows. Anything else, or no answer, is
-  declined.
+  declined. In `auto_paper` the tickets are answered for you; they still appear in the console.
 - **An ALERT line** in the console (also a `run_day_alert` or `reconcile_alert` in the
   journal, and on the Live page) needs a look.
 - **"the SIP subscription may have lapsed"**: Alpaca refused SIP. Nothing trades today on
@@ -372,7 +407,10 @@ Start the UI and keep **http://127.0.0.1:8765/#/live** open:
 **Stop everything (the kill switch)**
 
 1. **Stop new orders:** set `"trading_enabled": false` in `config\limits.json`. risk_check
-   then refuses every order, from the next decision on and at the send.
+   then refuses every order, from the next decision on and at the send. This one edit also
+   stops `auto_paper`: a new decision's order is refused before any answer, and a ticket
+   already showing is answered but refused at the re-check. No order is approved. To keep trading but approve by hand
+   again, set `"approval_mode": "manual"` instead.
 2. **Stop run_day:** press Ctrl+C in its window, or End the task in Task Scheduler. Ctrl+C
    lets it make a last reconcile pass and alert if anything is still open. A stopped run_day
    flattens nothing at the flat-by.

@@ -47,6 +47,7 @@ from pipeline.ledger import PlanLedger
 from pipeline.market import NY
 from pipeline.order_flow import (
     Ask,
+    AutoPaperApprover,
     Clock,
     Outcome,
     Proposal,
@@ -169,12 +170,16 @@ def run_decision(
     timeout_s: float | None = None,
     broker: Any | None = None,
     before_analysts: Callable[[], object] | None = None,
+    approver: AutoPaperApprover | None = None,
 ) -> DecisionResult:
     """Run one decision. `ask=None` stops after the ticket (no approval, nothing journaled
     as approved). A PASS, or a BUY that cannot be sized or fails the risk check, ends with
     no order. If the journal cannot be locked or written during approval (#129), the outcome
     is "journal_locked" (or "journal_error"), nothing is approved, and the attempt is
     journaled (one retry).
+
+    `approver` (#285): run_day's AutoPaperApprover in approval_mode auto_paper, passed to
+    approve(); None (every other caller) means a human answers `ask`.
 
     With a `broker` (the Alpaca paper client), an approved order is sent once through
     pipeline.send.send_approved; `result.sent` says what happened. Without one nothing is
@@ -303,12 +308,13 @@ def run_decision(
         try:
             result.outcome = approve(result.proposal, ledger, journal=journal, ask=ask,
                                      clock=clock, quotes=quotes, events=events,
-                                     sends=broker is not None)
+                                     sends=broker is not None, approver=approver)
         except JournalError as exc:
             # #129: the journal lock timed out (or a write failed) after the answer. Nothing is
             # approved, since an approval exists only once its entry is written, but the attempt
             # must still leave a record: one entry, written with one retry.
-            said_yes = bool(answers) and is_yes(answers[-1])
+            said_yes = ((bool(answers) and is_yes(answers[-1]))
+                        or (approver is not None and is_yes(approver.last_answer)))
             result.outcome = _journal_failed(result.proposal, journal, exc, clock,
                                              said_yes=said_yes)
         timings["approval"] = int((time.monotonic() - t0) * 1000)

@@ -36,6 +36,9 @@ The day (New York time, the NYSE calendar in tools/market_calendar.py):
 A decision counts when it starts (run_decision's before_analysts hook, after the free SEC
 check). Each ticket is asked in the watched terminal until the moment the decision was
 counted + max_plan_age_s (never after the plan's expiry); no answer by then is declined.
+With limits.approval_mode "auto_paper" (#285; paper true, never with a live flag, else
+REFUSED) run_day answers the tickets itself: each is still printed and journaled, and every
+check after the answer is unchanged (pipeline.order_flow.AutoPaperApprover).
 
 A heartbeat file (journal/state/run_day.heartbeat.json) is rewritten at every step and, by a
 background thread, at least every HEARTBEAT_S seconds of real time, during decisions too: a
@@ -83,13 +86,14 @@ from pipeline.events import listing_input, reporting_check
 from pipeline.filelock import LockTimeout, exclusive_file_lock
 from pipeline.flatten import flat_by_reached, still_open
 from pipeline.market import NY, run_scan
-from pipeline.order_flow import wall_clock
+from pipeline.order_flow import AutoPaperApprover, auto_paper_refusal, wall_clock
 from pipeline.reconcile import POLL_S as RECONCILE_POLL_S
 from pipeline.reconcile import STALE_S as RECONCILE_STALE_S
 from pipeline.reconcile import Reconciler
 from pipeline.terminal import WatchedTerminal
 from tools.atomic_write import atomic_write_text
 from tools.broker import ACTION_LOCK, BrokerError
+from tools.config import AUTO_PAPER_APPROVAL
 from tools.feed import SIP_LAPSE_HINT, sip_refusal
 from tools.market_calendar import (
     CalendarError,
@@ -165,6 +169,9 @@ class Day:
     limits: Any | None = None  # the checked limits (the flat-by guard on sends, #135)
     closed_out: bool = False  # the reconciler's final pass ran and what is open was checked
     feed_alerted: bool = False  # a refused-SIP alert was raised today (#271): once per run
+    # A live path was requested (#285). run_day has no --live today (argparse refuses one);
+    # any future live flag must set this, and run_day refuses to start with it in every mode.
+    live: bool = False
 
     @property
     def feed(self) -> str | None:
@@ -317,6 +324,12 @@ def decide_one(day: Day, symbol: str, limits: Any) -> str | None:
     # ticket's deadline counts from there, never later than the plan's expiry.
     due = {"at": start + age}
     ask = day.terminal.asker(lambda: due["at"], day.clock)
+    # #285: an approver only when this run STARTED in auto_paper (run_day checked paper and no
+    # live flag), so a run started in manual never auto-approves. approve() reads the limits
+    # again at every ticket: set to manual, the next ticket asks the human; set back to
+    # auto_paper in a run that started in it, auto approval resumes.
+    approver = (AutoPaperApprover(day.write) if limits.approval_mode == AUTO_PAPER_APPROVAL
+                else None)
     budget = day.budget
     day.terminal.last_timed_out = False  # S4: never carried over from the last decision
 
@@ -330,7 +343,7 @@ def decide_one(day: Day, symbol: str, limits: Any) -> str | None:
         result = run_decision(symbol, data=day.data, clients=day.clients, journal=day.journal,
                               clock=day.clock, ask=ask,
                               broker=GuardedBroker(day) if day.broker is not None else None,
-                              before_analysts=count_it)
+                              before_analysts=count_it, approver=approver)
     except SymbolSkipped as exc:  # #170: not a decision, nothing counted, not retried today
         day.skipped.add(symbol)
         day.write(f"{symbol} skipped: {exc.reason}")
@@ -682,6 +695,16 @@ def run_day(day: Day, *, limits: Any | None = None) -> int:
     if limits.paper is not True:
         day.write("refused: paper must be true (CLAUDE.md rule 6)")
         return REFUSED
+    if day.live:  # #285: run_day is paper only (CLAUDE.md rule 6), in every approval mode
+        day.write("refused: run_day is paper only and never runs with a live flag")
+        return REFUSED
+    if limits.approval_mode == AUTO_PAPER_APPROVAL:  # #285: paper only, never with live
+        why = auto_paper_refusal(limits, live=day.live)
+        if why is not None:
+            day.write(f"refused: {why}")
+            return REFUSED
+        day.write("approval_mode auto_paper: tickets are answered yes without a human, on the "
+                  "Alpaca PAPER account only. To stop new entries: trading_enabled false.")
     day.limits = limits
     now = day.clock()
     today = now.astimezone(NY).date()
@@ -724,6 +747,7 @@ def _locked_day(day: Day, limits: Any, now: datetime, today: date) -> int:
         day.journal.append({"status": "run_day_start", "day": today.isoformat(),
                             "at": day.clock().astimezone(NY).isoformat(), "pid": os.getpid(),
                             "caps": vars(day.config.caps), "feed": day.feed,
+                            "approval_mode": limits.approval_mode,
                             "universe": list(day.config.universe)})
     except JournalError as exc:
         day.write(f"\aALERT: refused: the run_day_start entry could not be journaled: {exc}")

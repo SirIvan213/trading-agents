@@ -623,7 +623,8 @@ def test_approved_entry_has_exactly_these_keys(ledger, journal):
     _, e = approved(ledger, journal)
     assert set(e) == {"status", "reason", "run_id", "plan_id", "symbol", "order", "max_loss",
                       "decided_by", "quote", "verdict", "checked_at", "approved_at",
-                      "plan_age_s", "gate", "client_order_id", "expires_at", "feed"}
+                      "plan_age_s", "gate", "client_order_id", "expires_at", "feed",
+                      "approved_by", "ticket"}
 
 
 def test_approved_entry_carries_the_deterministic_client_order_id(ledger, journal):
@@ -733,11 +734,12 @@ def test_propose_signature_pinned():
 
 
 def test_approve_signature_pinned():
+    # `approver` (#285): run_day's AutoPaperApprover, which only decides who answers
     assert params(approve) == ["p", "ledger", "journal", "ask", "clock", "quotes", "events",
-                               "sends"]
+                               "sends", "approver"]
     kw_only = [n for n, p in inspect.signature(approve).parameters.items()
                if p.kind is inspect.Parameter.KEYWORD_ONLY]
-    assert kw_only == ["journal", "ask", "clock", "quotes", "events", "sends"]
+    assert kw_only == ["journal", "ask", "clock", "quotes", "events", "sends", "approver"]
 
 
 def test_ticket_functions_take_only_a_proposal():
