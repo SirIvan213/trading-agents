@@ -174,6 +174,7 @@ def test_refusal_in_manual_mode():
 def test_run_day_refuses_auto_paper_with_paper_false(tmp_path, monkeypatch):
     day, clock, dec, out = make_day(tmp_path, monkeypatch, universe=["SA"])
     assert rd.run_day(day, limits=replace(AUTO, paper=False)) == rd.REFUSED
+    assert out[-1] == "refused: limits config is invalid"  # the loader refuses it first
     assert dec.calls == [] and not (tmp_path / "j.jsonl").exists()
     assert not (tmp_path / "state").exists()  # refused before the lock and the budget
 
@@ -182,9 +183,17 @@ def test_run_day_refuses_auto_paper_with_a_live_flag(tmp_path, monkeypatch):
     day, clock, dec, out = make_day(tmp_path, monkeypatch, universe=["SA"])
     day.live = True
     assert rd.run_day(day, limits=AUTO) == rd.REFUSED
-    assert out[-1] == "refused: auto_paper never runs with a live flag"
+    assert out[-1] == "refused: run_day is paper only and never runs with a live flag"
     assert dec.calls == [] and not (tmp_path / "j.jsonl").exists()
     assert not (tmp_path / "state").exists()
+
+
+def test_run_day_refuses_a_live_flag_in_manual_too(tmp_path, monkeypatch):
+    day, clock, dec, out = make_day(tmp_path, monkeypatch, universe=["SA"])
+    day.live = True
+    assert rd.run_day(day, limits=MANUAL) == rd.REFUSED
+    assert out[-1] == "refused: run_day is paper only and never runs with a live flag"
+    assert dec.calls == [] and not (tmp_path / "state").exists()
 
 
 def test_main_refuses_a_live_flag_before_anything_is_built(tmp_path, monkeypatch, capsys):
@@ -343,6 +352,7 @@ def test_an_unreadable_config_at_the_ticket_approves_nothing(ledger, journal, li
     assert approver.last_answer is None and console.lines[-1].startswith("no order: ")
     (e,) = raw_lines(journal)
     assert e["status"] == "declined" and e["reason"] == out.reason and e["ticket"]
+    assert e["approval_mode"] == "auto_paper"  # never reads as a human's no
 
 
 def test_paper_not_true_at_the_ticket_approves_nothing(ledger, journal, limits):
@@ -526,3 +536,57 @@ def test_a_journal_lock_timeout_after_an_auto_yes_says_after_a_yes(tmp_path, mon
     assert "after a yes" in result.outcome.reason and "nothing approved" in result.outcome.reason
     statuses = [e["status"] for e in raw_lines(journal)]
     assert decide.JOURNAL_LOCKED in statuses and APPROVED not in statuses
+
+
+# ======================= review follow-ups =======================
+
+def test_without_an_approver_the_human_is_asked_even_in_auto_paper(ledger, journal, limits):
+    """pipeline.decide's CLI and the smoke scripts pass no approver: a human answers, whatever
+    the config says."""
+    assert limits.now.approval_mode == "auto_paper"
+    asked: list[str] = []
+    p = proposed(ledger, journal)
+    out = approve(p, ledger, journal=journal, ask=lambda q: asked.append(q) or "yes",
+                  clock=at(T0 + timedelta(seconds=20)),
+                  quotes=quotes_at(T0 + timedelta(seconds=20)), events=events_clear())
+    assert len(asked) == 1 and out.status == APPROVED
+    (e,) = raw_lines(journal)
+    assert e["approved_by"] == "ivan"
+
+
+def test_check_before_send_still_blocks_an_auto_approved_order(ledger, journal, limits):
+    from pipeline.order_flow import check_before_send
+    out, _ = auto_approve(proposed(ledger, journal), ledger, journal)
+    assert out.status == APPROVED
+    now = T0 + timedelta(seconds=25)
+    assert check_before_send(out.recheck, journal=journal, now=now)["verdict"] == "PASS"
+    limits.now = replace(AUTO, trading_enabled=False)  # the kill switch before the send
+    verdict = check_before_send(out.recheck, journal=journal, now=now)
+    assert verdict["verdict"] == "BLOCK"
+    assert any("kill switch" in r for r in verdict["reasons"])
+
+
+def test_the_kill_switch_edited_in_the_file_after_the_ticket_stops_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(tc, "CONFIG_DIR", tmp_path)
+    path = tmp_path / "limits.json"
+    cfg = {**EXAMPLE_LIMITS, "approval_mode": "auto_paper"}
+    path.write_text(json.dumps(cfg), encoding="utf-8")
+    led = sealed_ledger()
+    journal = Journal(tmp_path / "j.jsonl")
+    p = proposed(led, journal)
+    path.write_text(json.dumps({**cfg, "trading_enabled": False}), encoding="utf-8")
+    out, approver = auto_approve(p, led, journal)
+    assert approver.last_answer == "yes"
+    assert out.status == "refused_after_approval" and "kill switch" in out.reason
+    assert APPROVED not in [e["status"] for e in raw_lines(journal)]
+
+
+def test_a_run_started_in_manual_never_auto_approves(tmp_path, monkeypatch):
+    """Started in manual, then the file says auto_paper mid-day: run_day still passes no
+    approver, so every ticket goes to the human."""
+    rec = Recording()
+    day, clock, dec, out = make_day(tmp_path, monkeypatch, universe=["SA", "SB"],
+                                    decisions=rec)
+    monkeypatch.setattr(of, "load_checked_limits", lambda *a, **k: AUTO)
+    assert rd.run_day(day, limits=MANUAL) == rd.OK
+    assert rec.approvers and all(a is None for a in rec.approvers)

@@ -104,7 +104,7 @@ class AutoPaperApprover:
         journaled with the outcome, and answered "yes"; approved_by is "auto_paper";
       - approval_mode switched back to "manual": the human is asked, as in manual mode;
       - anything else (an unreadable limits config, paper not true): no approval, journaled
-        as declined.
+        as declined with "approval_mode": "auto_paper", so it never reads as a human's no.
     Everything after the answer is unchanged: the re-check (plan expiry, event gate,
     risk_check with the kill switch, quote age, a changed plan), check_before_send, every cap,
     the reconciler and the flat-by. `last_answer` is the answer it gave at the last ticket
@@ -485,7 +485,8 @@ def approve(
             reason = f"auto approval refused: {refusal}"
             approver.write(ticket)
             approver.write(f"no order: {reason}")
-            journal.append(_entry(p, "declined", reason, ticket=ticket))
+            journal.append(_entry(p, "declined", reason, ticket=ticket,
+                                  approval_mode=AUTO_PAPER_APPROVAL))
             return Outcome("declined", reason, p)
     if approved_by == HUMAN_APPROVER:
         try:

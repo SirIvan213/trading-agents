@@ -112,8 +112,8 @@ as "approved, not sent".
 ## While it runs
 
 - **Approving a ticket** (`"approval_mode": "manual"`, the default). The console shows each
-  order ticket, rings the bell, and says by when to answer. Type `yes` and Enter to approve. Anything else, or no answer before the
-  plan expires, is declined. A `yes` typed before the ticket appears never counts.
+  order ticket, rings the bell, and says by when to answer. Type `yes` and Enter to approve.
+  Anything else, or no answer before the plan expires, is declined. A `yes` typed before the ticket appears never counts.
   Type only after the ticket appears: characters typed earlier without Enter can stay in
   the console's line and be sent by your next Enter.
 - **Heartbeat.** `journal\state\run_day.heartbeat.json` is rewritten at least every 30 seconds,
@@ -141,14 +141,18 @@ send, every limit and daily cap, the reconciler, its blocks, and the flat-by. A 
 refused there is refused the same way in both modes.
 
 **Paper only.** `auto_paper` with `"paper": false` is an invalid limits config, so nothing
-starts. run_day has no `--live` flag; passing one is refused (exit 2) before anything runs.
+starts. run_day has no `--live` flag; passing one is refused (exit 2) before anything runs,
+in either mode.
 
 **Turn it on:** set `"approval_mode": "auto_paper"` in `config\limits.json` (with
-`"paper": true`). It applies from the next time run_day starts, never to a day already running.
+`"paper": true`). It applies from the next time run_day starts: a run that started in
+`manual` never auto-approves.
 
 **Turn it off:** set `"approval_mode": "manual"`. The limits are read again at every ticket, so
 the next ticket waits for your `yes` in the console, even in a run that started in
-`auto_paper`. (A config that cannot be read at that moment approves nothing.)
+`auto_paper`. Setting it back to `"auto_paper"` in that same run resumes automatic answers.
+(A config that cannot be read at that moment approves nothing; its journal entry is a
+`declined` with `"approval_mode": "auto_paper"`, never a human's no.)
 
 **Stop all new entries:** `"trading_enabled": false`, the kill switch, works in both modes
 from the next ticket. See "Stop everything" in the checklist below.

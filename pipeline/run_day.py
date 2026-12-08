@@ -170,7 +170,7 @@ class Day:
     closed_out: bool = False  # the reconciler's final pass ran and what is open was checked
     feed_alerted: bool = False  # a refused-SIP alert was raised today (#271): once per run
     # A live path was requested (#285). run_day has no --live today (argparse refuses one);
-    # any future live flag must set this, and approval_mode auto_paper refuses to start with it.
+    # any future live flag must set this, and run_day refuses to start with it in every mode.
     live: bool = False
 
     @property
@@ -324,9 +324,10 @@ def decide_one(day: Day, symbol: str, limits: Any) -> str | None:
     # ticket's deadline counts from there, never later than the plan's expiry.
     due = {"at": start + age}
     ask = day.terminal.asker(lambda: due["at"], day.clock)
-    # #285: auto_paper only when this run STARTED in it (run_day checked paper and no live
-    # flag); approve() reads the limits again at every ticket, so switching back to manual
-    # takes effect at the next ticket, and switching to auto_paper at the next start.
+    # #285: an approver only when this run STARTED in auto_paper (run_day checked paper and no
+    # live flag), so a run started in manual never auto-approves. approve() reads the limits
+    # again at every ticket: set to manual, the next ticket asks the human; set back to
+    # auto_paper in a run that started in it, auto approval resumes.
     approver = (AutoPaperApprover(day.write) if limits.approval_mode == AUTO_PAPER_APPROVAL
                 else None)
     budget = day.budget
@@ -693,6 +694,9 @@ def run_day(day: Day, *, limits: Any | None = None) -> int:
         return REFUSED
     if limits.paper is not True:
         day.write("refused: paper must be true (CLAUDE.md rule 6)")
+        return REFUSED
+    if day.live:  # #285: run_day is paper only (CLAUDE.md rule 6), in every approval mode
+        day.write("refused: run_day is paper only and never runs with a live flag")
         return REFUSED
     if limits.approval_mode == AUTO_PAPER_APPROVAL:  # #285: paper only, never with live
         why = auto_paper_refusal(limits, live=day.live)
