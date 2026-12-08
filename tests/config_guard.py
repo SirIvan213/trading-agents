@@ -1,0 +1,75 @@
+"""No test may read (or write) this machine's config/limits.json or config/run_day.json (#288).
+
+Both files are git-ignored and exist only on a developer's PC, so a test that reads them can
+pass there and fail in CI, or change its meaning with a local edit (approval_mode,
+trading_enabled). Two layers, imported by tests/conftest.py and ui/tests/conftest.py:
+
+  - redirect: every default config path points at a temporary folder holding ONLY copies of the
+    two example files, so load_limits() reads the example limits and load_run_day_config()
+    finds no run_day.json, as in CI. A test that needs another config writes its own;
+  - tripwire: opening one of the two real files raises, and the test fails at teardown even
+    when the code under test swallowed the error. It covers opens through Python (not another
+    process, and not a raw Win32 CreateFileW such as ui/api/readers/shared_open.py, whose
+    paths the redirect covers).
+"""
+from __future__ import annotations
+
+import atexit
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+import pytest
+
+import pipeline.budget  # noqa: F401 - loaded first, so it is always redirected
+import tools.config  # noqa: F401 - likewise
+
+REAL_CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
+LOCAL_NAMES = ("limits.json", "run_day.json")
+_FORBIDDEN = frozenset(os.path.normcase(str(REAL_CONFIG_DIR / n)) for n in LOCAL_NAMES)
+
+EXAMPLE_CONFIG_DIR = Path(tempfile.mkdtemp(prefix="trading-agents-test-config-"))
+atexit.register(shutil.rmtree, EXAMPLE_CONFIG_DIR, ignore_errors=True)
+for _name in ("limits.example.json", "run_day.example.json"):
+    shutil.copyfile(REAL_CONFIG_DIR / _name, EXAMPLE_CONFIG_DIR / _name)
+
+# Every module-level name that holds a default config location. Some are imported by value
+# (`from pipeline.budget import CONFIG_PATH`), so each module is patched where it keeps one.
+_REDIRECTS = (
+    ("tools.config", "CONFIG_DIR", EXAMPLE_CONFIG_DIR),
+    ("pipeline.budget", "CONFIG_PATH", EXAMPLE_CONFIG_DIR / "run_day.json"),
+    ("pipeline.scan_replay", "CONFIG_PATH", EXAMPLE_CONFIG_DIR / "run_day.json"),
+    ("pipeline.universe_check", "CONFIG_PATH", EXAMPLE_CONFIG_DIR / "run_day.json"),
+    ("ui.api.paths", "CONFIG_DIR", EXAMPLE_CONFIG_DIR),
+)
+
+violations: list[str] = []
+
+
+def _tripwire(event: str, args: tuple) -> None:
+    if event != "open" or not args or not isinstance(args[0], str | bytes | os.PathLike):
+        return
+    path = os.fsdecode(args[0])
+    if not path.lower().endswith(LOCAL_NAMES):  # cheap: almost every open ends here
+        return
+    if os.path.normcase(os.path.abspath(path)) in _FORBIDDEN:
+        violations.append(path)
+        raise RuntimeError(f"a test opened the local config {path} (#288)")
+
+
+sys.addaudithook(_tripwire)  # at import, so module-level reads during collection count too
+
+
+@pytest.fixture(autouse=True)
+def _example_configs_only(monkeypatch):
+    # not yet imported modules take the patched value from tools.config / pipeline.budget
+    for module, name, value in _REDIRECTS:
+        if module in sys.modules:
+            monkeypatch.setattr(sys.modules[module], name, value)
+    yield
+    if violations:
+        seen = sorted(set(violations))
+        violations.clear()
+        pytest.fail(f"opened the local config, which tests must never read (#288): {seen}")

@@ -8,6 +8,7 @@ import socket
 import pytest
 
 from journal.log import Journal
+from tests.config_guard import _example_configs_only  # noqa: F401 - autouse (#288)
 from tests.conftest import _no_network  # noqa: F401 - autouse: no test reaches the network
 from ui.api.paths import Paths
 from ui.tests.journal_fixtures import write_day
