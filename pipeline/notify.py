@@ -194,7 +194,8 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\\\\[^\s'\"]+"), "[path]"),  # \\server\share
     (re.compile(r"(?<![\w.:])~?/(?:[\w.-]+/)+[\w.-]*"), "[path]"),  # /home/x/...
     (re.compile(r"\b[\w.-]+(?:[\\/][\w.-]+)+\.[A-Za-z]\w*\b"), "[path]"),  # journal/x.json
-    (re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"), "[email]"),
+    # an address ends in a letter domain: "AAPL@187.50" is not one
+    (re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}\b"), "[email]"),
     (re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
                 r"[0-9a-fA-F]{12}\b"), "[id]"),  # Alpaca account and order ids
     (re.compile(r"\bta-[0-9a-f]{32}\b"), "[order]"),  # journal.orders.client_order_id
@@ -214,8 +215,12 @@ def _secret_values(env: Mapping[str, str]) -> list[str]:
 def _local_dirs(env: Mapping[str, str]) -> list[str]:
     """This machine's home, repo and temp folders: a path under one is removed whole, even
     with a space in it (C:\\Users\\jane doe\\...)."""
-    found = {str(Path.home()), str(ROOT), tempfile.gettempdir(),
-             env.get("USERPROFILE", ""), env.get("HOME", "")}
+    found = {str(ROOT), env.get("USERPROFILE", ""), env.get("HOME", "")}
+    for where in (Path.home, tempfile.gettempdir):
+        try:  # Path.home() raises when no home folder can be found: skip it
+            found.add(str(where()))
+        except Exception:  # noqa: BLE001
+            pass
     out = set()
     for d in found:
         d = d.strip().rstrip("\\/")
@@ -224,15 +229,31 @@ def _local_dirs(env: Mapping[str, str]) -> list[str]:
     return sorted(out, key=len, reverse=True)
 
 
-def scrub(text: object, env: Mapping[str, str] | None = None) -> str:
+def _cut(text: str, limit: int) -> str:
+    """At most `limit` characters, cut at the last whitespace so no partial token survives
+    (some patterns below are quadratic on long input)."""
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    at = max(head.rfind(c) for c in " \n\t")
+    return (head[:at] if at >= 0 else "") + " ..."
+
+
+def scrub(text: object, env: Mapping[str, str] | None = None, *,
+          limit: int | None = None) -> str:
     """`text` without secret environment values, local folders and paths, URLs, email
-    addresses, account or order ids and long digit runs. Prices and P&L stay as recorded."""
+    addresses, account or order ids and long digit runs. Prices and P&L stay as recorded.
+    With `limit`, the text is cut to about that many characters after the (linear) secret
+    and folder passes and before the patterns."""
     env = os.environ if env is None else env
     out = str(text)
     for secret in _secret_values(env):
         out = out.replace(secret, "[redacted]")
-    for folder in _local_dirs(env):
-        out = re.sub(re.escape(folder) + _NOT_IN_PATH, "[path]", out, flags=re.IGNORECASE)
+    for folder in _local_dirs(env):  # a whole folder name: /app never matches in "apple"
+        out = re.sub(r"(?<![\w.])" + re.escape(folder) + r"(?![\w.-])" + _NOT_IN_PATH,
+                     "[path]", out, flags=re.IGNORECASE)
+    if limit is not None:
+        out = _cut(out, limit)
     for pattern, replacement in _PATTERNS:
         out = pattern.sub(replacement, out)
     return out
@@ -294,7 +315,8 @@ class Notifier:
                 return False
             if self._put(message):
                 return True
-            if key is not None:  # never queued: a later repeat may still be sent
+            if key is not None:  # never queued: a later repeat may still be sent. (A
+                # repeat posted between _fresh and here is dropped too; the queue was full.)
                 with self._lock:
                     self._last.pop(key, None)
             return False
@@ -380,8 +402,8 @@ class Notifier:
 
     def _send(self, message: Message) -> None:
         try:
-            clean = Message(scrub(message.title, self._env)[:MAX_TITLE],
-                            _fit(scrub(message.body, self._env)),
+            clean = Message(scrub(message.title, self._env, limit=2 * MAX_TITLE)[:MAX_TITLE],
+                            _fit(scrub(message.body, self._env, limit=2 * MAX_BODY)),
                             message.priority, message.tags)
             self._sender.send(clean)
         except NotifySendError as exc:

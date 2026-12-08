@@ -264,6 +264,32 @@ def test_scrub_removes_ids_emails_and_whole_local_paths():
     assert "'[path]'" in out and out.endswith("end") and "[id]" in out and "[email]" in out
 
 
+def test_a_short_local_folder_is_matched_only_as_a_whole_name(monkeypatch):
+    env = {"HOME": "/app"}
+    out = scrub("buy/apple at /app/x/j and s/approved; AAPL@187.50", env)
+    assert out == "buy/apple at [path] and s/approved; AAPL@187.50"
+
+
+def test_scrub_works_without_a_home_folder(monkeypatch):
+    from pathlib import Path
+
+    def no_home():
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(Path, "home", no_home)
+    assert scrub("ok 25.03", {}) == "ok 25.03"
+
+
+@pytest.mark.parametrize("bad", ["a-" * 20000 + "/b", "1." * 20000, "a." * 20000 + "@",
+                                 "1" * 20000 + ".5"])
+def test_a_huge_text_is_cut_before_the_patterns(bad):
+    t0 = time.perf_counter()
+    out = scrub(bad + " PKSECRET12345", {"X_KEY": "PKSECRET12345"},
+                limit=2 * nt.MAX_BODY)
+    assert time.perf_counter() - t0 < 5.0
+    assert len(out) <= 2 * nt.MAX_BODY + 10 and "PKSECRET12345" not in out
+
+
 def test_a_long_body_fits_ntfys_byte_limit():
     rec = Recording()
     n = notifier(rec)
