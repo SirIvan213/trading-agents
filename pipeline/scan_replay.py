@@ -19,11 +19,11 @@ Feeds: the replay's main rows are IEX. Since #271 the live scan reads limits.mar
 (SIP by default, on the flat-fee Algo Trader Plus plan), so with the default config it is the
 --compare-sip side that shows what run_day's scan reads.
 
-Only Ivan runs it. READ-ONLY and FREE data only (CLAUDE.md rule 6): Alpaca market data on the
-IEX feed (daily bars, minute bars, historical trades and quotes), SIP history with
---compare-sip, and Alpaca's asset endpoint for the listing check. No Claude, FMP, Alpha
-Vantage or SEC call, no broker, no order, and nothing is written (no journal, no state, no
-config).
+Only Ivan runs it. READ-ONLY and FREE data only: Alpaca market data on the IEX feed (daily
+bars, minute bars, historical trades and quotes), SIP history with --compare-sip, and Alpaca's
+asset endpoint for the listing check. The market-data requests fall under CLAUDE.md rule 6's
+"Alpaca market data" approval (flat fee, no per-call charge). No Claude, FMP, Alpha Vantage or
+SEC call, no broker, no order, and nothing is written (no journal, no state, no config).
 
 For each symbol in config/run_day.json (or --symbols) and each time (default 09:40, 10:30,
 12:00, 14:00, 15:20 ET), it rebuilds the snapshot the live scan would have read at that time

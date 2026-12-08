@@ -5,8 +5,9 @@ config/run_day.json's `universe` (a stop-gap list; the whole-market scan, #205, 
     python -m pipeline.universe_check --write    # also back up run_day.json, then replace
                                                  # ONLY its "universe"
 
-Only Ivan runs it. FREE sources only (CLAUDE.md rule 6): Alpaca paper data (the asset
-endpoint and daily bars) and SEC EDGAR. No FMP, Alpha Vantage or Claude, no order, no broker.
+Only Ivan runs it. FREE sources only: Alpaca paper data (the asset endpoint and daily bars)
+and SEC EDGAR. Its market-data requests fall under CLAUDE.md rule 6's "Alpaca market data"
+approval (flat fee, no per-call charge). No FMP, Alpha Vantage or Claude, no order, no broker.
 Each criterion reuses existing code, and no new client is written:
 
   - primary listing on NASDAQ, NYSE or NYSE American: pipeline.events.listing_input
