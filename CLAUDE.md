@@ -50,18 +50,19 @@ checks it against hard risk limits, and gets approval before anything reaches a
 
    **`run_day`'s capped calls (Phase 5, #156):** the Claude, FMP and Alpha Vantage
    calls made by `pipeline.run_day` are pre-approved, but only when all of these hold:
-   - a scheduler Ivan set up himself launched it: the Windows Task Scheduler task on
-     his PC, or the systemd timer `ta-run-day.timer` on his server (#298), including
-     that service's own restarts under its configured policy (`Restart=on-failure`,
-     at most 3 starts in 2 hours, each through the start-of-day check). Ivan starting
-     that same task or unit by hand after a failure, or after a reboot he did not make
-     (for example the provider's maintenance), counts as his scheduler too: Task
-     Scheduler's **Run**, or `systemctl --user start ta-run-day.service`. Every such
-     start goes through the start-of-day broker check, with the same flags, the same
-     caps and the same machine's daily budget. Typing `python -m pipeline.run_day
-     --scheduled` himself does not count. Exactly one of the two schedulers is enabled
-     on any New York day. Each machine keeps its own daily budget, so the switch
-     between them happens only between trading days, never during one;
+   - a scheduler Ivan set up himself launched it: the Windows Task Scheduler task on his
+     PC, or the systemd timer `ta-run-day.timer` on his server (#298), including that
+     service's own restarts under its configured policy (`Restart=on-failure`, at most
+     3 starts in 2 hours, each through the start-of-day check). Ivan starting that
+     same task or unit by hand after a failure (a crash or a held day, not a stop Ivan
+     or the deadline asked for), or after a reboot he did not make (for example the
+     provider's maintenance), counts as his scheduler too: Task Scheduler's **Run**,
+     or `systemctl --user start ta-run-day.service`. Every such start goes through the
+     start-of-day broker check, with the same flags, the same caps and the same
+     machine's daily budget. Typing `python -m pipeline.run_day --scheduled` himself
+     does not count. Exactly one of the two schedulers is enabled on any New York day.
+     Each machine keeps its own daily budget, so the switch between them happens only
+     between trading days, never during one;
    - `paper` is `true`;
    - `run_day` enforces all four daily caps in code, and refuses to start if any cap
      is missing or invalid (fail closed):
