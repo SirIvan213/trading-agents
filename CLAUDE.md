@@ -50,7 +50,16 @@ checks it against hard risk limits, and gets approval before anything reaches a
 
    **`run_day`'s capped calls (Phase 5, #156):** the Claude, FMP and Alpha Vantage
    calls made by `pipeline.run_day` are pre-approved, but only when all of these hold:
-   - Windows Task Scheduler launched it, from the task Ivan set up;
+   - a scheduler Ivan set up himself launched it: the Windows Task Scheduler task on
+     his PC, or the systemd timer `ta-run-day.timer` on his server (#298), including
+     that service's own restarts under its configured policy (`Restart=on-failure`,
+     at most 3 starts in 2 hours, each through the start-of-day check). Ivan starting
+     that same task or unit by hand after a failure (Task Scheduler's **Run**, or
+     `systemctl --user start ta-run-day.service`) counts as his scheduler too: same
+     flags, same caps, same machine's daily budget. Typing `python -m pipeline.run_day
+     --scheduled` himself does not. Exactly one of the two schedulers is enabled on
+     any New York day. Each machine keeps its own daily budget, so the switch between
+     them happens only between trading days, never during one;
    - `paper` is `true`;
    - `run_day` enforces all four daily caps in code, and refuses to start if any cap
      is missing or invalid (fail closed):
@@ -75,10 +84,14 @@ checks it against hard risk limits, and gets approval before anything reaches a
    `risk_check` blocks every new entry for the rest of the day.
    Nothing carries over between days, and the run never raises a cap.
 
-   Nothing else is covered by this approval: smoke scripts, ad hoc or manual runs, new
-   paid sources and raising a cap still need Ivan's explicit approval each time. A
-   Claude Code session must never start `run_day`, or create or change its scheduled
-   task, under this approval.
+   Nothing else is covered by this approval: smoke scripts, ad hoc or manual runs
+   (other than Ivan's by-hand start of the scheduled task or unit after a failure,
+   above), new paid sources and raising a cap still need Ivan's explicit approval
+   each time. A Claude Code session must never start `run_day`, or create, install,
+   enable, change, start, restart or reset its scheduled task or its systemd units,
+   under this approval. Claude Code may write unit templates and scripts under
+   `deploy/` in a reviewed PR; only Ivan installs and enables them. No Claude Code
+   session runs on the server.
 
    **Alpaca market data (Algo Trader Plus, #271).** Ivan subscribes to Alpaca's Algo
    Trader Plus plan: real-time SIP market data for a flat monthly fee, with no per-call
@@ -239,8 +252,16 @@ it BUYs one tool-produced plan by `plan_id`, or PASSes.
 
 The scheduler `run_day` (#156, #157, with #141, #131) is built. **Agent orders now reach the
 Alpaca paper account** through `python -m pipeline.run_day --scheduled --send`, which only
-Ivan's Task Scheduler task passes. Both `pipeline.reconcile` and `pipeline.flatten` declare
+Ivan's scheduler passes: the Task Scheduler task on his PC or, once set up (#298),
+`ta-run-day.service` on his server. Both `pipeline.reconcile` and `pipeline.flatten` declare
 `RUN_DAY_READY`.
+
+**In progress: an unattended server (#298),** so Ivan can travel. run_day will run on a
+small Ubuntu server under systemd, with exactly one runner enabled on any day (the laptop's
+tasks are disabled first). PRs, in order: the headless run_day (#300), the STOP file
+(#303), the watchdog (#306), `flatten --now --if-past-flat-by` (#308), the rule 6 wording,
+the unit templates, and the setup guide with the go/no-go criteria. The second-runner check
+and the UI over Tailscale come after Dec 22.
 
 Outside the NYSE session (before 09:30 ET, at or after the close, weekends, holidays, an
 uncovered year), nothing cancels or closes at the broker. It blocks and alerts instead.
