@@ -29,6 +29,13 @@ running until then (#248). A position from an earlier day is never closed automa
 
     python -m pipeline.flatten --check   # read only: today's flat-by, and what --now would do
     python -m pipeline.flatten --now     # flatten today's positions now (Ivan, or a backstop)
+    python -m pipeline.flatten --now --if-past-flat-by   # the backstop timer (#298 PR 4)
+
+--if-past-flat-by makes --now act only once today's flat-by has passed (the configured
+flat_by, 15:55 ET by default; at most 12:55 on an early close). Before it, nothing is done and
+the exit code is 6, before any broker call. So one backstop timer can fire at 12:57 and 15:57
+ET every weekday: the 12:57 run does nothing on a normal day, and the early-close dates stay in
+the calendar alone. The 15:57 run must stay after the configured flat_by.
 """
 from __future__ import annotations
 
@@ -239,6 +246,7 @@ def _await_flat(broker: Any, symbol: str, detail: str, actions: list[str],
 
 LOCK_REFUSED = 4  # run_day is running and watching: it flattens at the flat-by itself
 MARKET_CLOSED = 5  # outside the session (or the calendar cannot tell): nothing done
+BEFORE_FLAT_BY = 6  # --if-past-flat-by before today's flat-by: nothing done (#298 PR 4)
 NOT_FLAT = 1
 # run_day holds its lock and its reconciler made a pass within this: it is watching, --now
 # refuses. Wider than reconcile.STALE_S: one pass can take a minute (each symbol waits up to
@@ -378,10 +386,17 @@ def main(argv: list[str] | None = None, *, broker: Any = None, journal: Any = No
                       help="read only: print today's flat-by and what --now would do")
     mode.add_argument("--now", action="store_true",
                       help="flatten today's positions on the PAPER account now (Ivan only)")
+    p.add_argument("--if-past-flat-by", action="store_true",
+                   help="with --now: act only once today's flat-by has passed (the configured "
+                        "flat_by, 15:55 ET by default; at most 12:55 on an early close); "
+                        "before it, do nothing and exit 6. For a backstop timer that fires at "
+                        "12:57 and 15:57 ET every weekday")
     env = p.add_mutually_exclusive_group()
     env.add_argument("--env-file", type=Path, default=None, metavar="PATH")
     env.add_argument("--no-dotenv", action="store_true")
     args = p.parse_args(argv)
+    if args.if_past_flat_by and not args.now:
+        p.error("--if-past-flat-by goes with --now")
     clock = clock or (lambda: datetime.now(NY))
     try:
         limits = load_limits()
@@ -400,6 +415,9 @@ def main(argv: list[str] | None = None, *, broker: Any = None, journal: Any = No
         print(f"refused: {why}. Nothing was done; use the Alpaca paper dashboard",
               file=sys.stderr)
         return MARKET_CLOSED
+    if args.if_past_flat_by and not flat_by_reached(now, limits):  # before any broker call
+        print("today's flat-by has not passed yet: nothing was done (--if-past-flat-by)")
+        return BEFORE_FLAT_BY
     if broker is None:
         from pipeline.smoke_common import load_env
         from tools.broker import AlpacaPaperBroker
