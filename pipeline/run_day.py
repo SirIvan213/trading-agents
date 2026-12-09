@@ -62,6 +62,10 @@ entry, and a phone notification (#207, pipeline/notify.py: ntfy, best effort, se
 background thread that nothing on the trading path waits for). Notifications also go out for
 each BUY ticket and its answer, fills, closes with realized P&L, and the day's summary.
 
+The command line also writes the console to a daily log file, journal/logs (pipeline/runlog.py):
+faulthandler writes a native crash's traceback there, and an unhandled exception is logged in
+full and notified before the exit. Nothing in the day reads it.
+
 With a broker, the reconciler (pipeline/reconcile.py) runs in a thread every reconcile.POLL_S
 seconds and once before each decision, and writes its last-pass time to the heartbeat
 ("reconciled_at"). If that is more than reconcile.STALE_S old, or the thread died, run_day
@@ -1263,6 +1267,32 @@ def _build_live(config: RunDayConfig, *, clock: Callable[[], datetime], send: bo
                limits_now=load_checked_limits)
 
 
+def cli(argv: list[str] | None = None, *, log_dir: Path | None = None) -> int:
+    """`python -m pipeline.run_day`: main() with the day's log file (pipeline/runlog.py): the
+    console copied to journal/logs, faulthandler, and an unhandled exception logged in full
+    and notified before the exit. The log only watches: main() runs exactly as without it."""
+    from pipeline import runlog
+
+    args = sys.argv[1:] if argv is None else argv
+    session = runlog.start(args, **({"log_dir": log_dir} if log_dir is not None else {}))
+    code: object = 1
+    try:
+        code = main(args)
+        return code  # type: ignore[return-value]
+    except SystemExit as exc:  # argparse: --help, a bad argument
+        code = exc.code
+        raise
+    except KeyboardInterrupt:  # Ctrl+C or a stop signal before run_day's own handler
+        code = "interrupted"
+        raise
+    except BaseException as exc:
+        code = f"1 (unhandled {type(exc).__name__})"
+        runlog.crashed(session, exc)
+        raise
+    finally:
+        runlog.stop(session, code)
+
+
 if __name__ == "__main__":
     install_stop_signal()  # systemctl stop (SIGTERM) takes the Ctrl+C path
-    sys.exit(main())
+    sys.exit(cli())

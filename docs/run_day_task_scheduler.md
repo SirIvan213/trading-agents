@@ -109,7 +109,25 @@ in the code (`RUN_DAY_READY`). Without `--send`, run_day decides and journals ea
 as "approved, not sent".
 
 **Conditions**
-- Uncheck **Start the task only if the computer is on AC power** (or keep the PC plugged in).
+- Check **Start the task only if the computer is on AC power** for a moment, uncheck **Stop if
+  the computer switches to battery power** under it, then uncheck **Start the task only if the
+  computer is on AC power**. Unchecking only the first box greys out the second but keeps its
+  value, and Task Scheduler still applies it: on 2026-12-09 a one-second loss of AC power at
+  14:36 New York made Task Scheduler kill run_day mid-day (Last Run Result 0x8007042B, the
+  console window gone, no error logged). Check it from PowerShell; both must say `False`:
+
+  ```powershell
+  Get-ScheduledTask -TaskName 'trading-agents run_day' | ForEach-Object { $_.Settings } |
+    Select-Object DisallowStartIfOnBatteries, StopIfGoingOnBatteries
+  ```
+
+  To fix a task that says `True` (do the same for `trading-agents flatten backstop`):
+
+  ```powershell
+  $t = Get-ScheduledTask -TaskName 'trading-agents run_day'
+  $t.Settings.StopIfGoingOnBatteries = $false
+  Set-ScheduledTask -InputObject $t
+  ```
 - Check **Wake the computer to run this task**.
 
 **Settings**
@@ -133,6 +151,17 @@ as "approved, not sent".
 - **Alerts.** An `ALERT:` line in the console and a `run_day_alert` entry in the journal
   (`reconcile_alert` for the reconciler's), and a phone notification when it is set up (see
   "Phone notifications").
+- **Log file.** Everything the console shows is also written to
+  `journal\logs\run_day-YYYY-MM-DD.log` (the New York date run_day started), each line
+  stamped with its New York time and scrubbed like the phone notifications (no keys, URLs,
+  paths, account or order ids). Logs older than 14 days are deleted when run_day starts. A
+  native crash leaves Python's faulthandler traceback there (those lines show file paths). An
+  unhandled exception is logged in full and sends an urgent phone notification before
+  run_day exits. Each run starts with `=== run_day started` and ends with `=== run_day exits
+  with code N`: a log that stops without the exit line means the process was killed from
+  outside (Task Scheduler, a closed console window), which nothing inside it can catch. The
+  log only watches: nothing in run_day reads it, and a log that cannot be written changes
+  nothing.
 
 ## Phone notifications
 
