@@ -36,9 +36,13 @@ every pass also cancels each of today's working entries (and confirms it), and f
 of today's positions with pipeline.flatten.flatten_symbol, whatever its stop. Legs the
 flat-by cancelled itself are no reason for an "unprotected" block. Not flat yet: the alert
 repeats every pass, and after LOUD_S it says MANUAL ACTION NEEDED. An earlier day's position
-is never closed: blocked and alerted (decision 8). With today_only (pipeline.flatten's CLI,
-which has no start-of-day broker check), anything in a symbol with no order sent today counts
-as an earlier day's.
+is never closed: blocked and alerted (decision 8). With today_only (pipeline.flatten's and
+this module's CLI, which have no start-of-day broker check), the broker is matched to today's
+journal BY ORDER, never by symbol, as run_day's start-of-day check does (#257, #265): an open
+order is today's only if it is an order sent today or one of its bracket legs, and a position
+only if it is long and no larger than what today's orders still hold (held_by_today). A symbol
+holding anything else is an earlier day's: blocked, alerted, never closed or cancelled, even
+when it was also traded today (today's shares in it are then left for Ivan too).
 
 Outside the session (before 09:30 ET, at or after the close, a weekend or holiday, or a year
 the calendar does not cover) the reconciler sends NOTHING to the broker: no cancel, no close
@@ -115,6 +119,7 @@ from tools.realized import RealizedError, realized_pnl
 RUN_DAY_READY = True
 FINAL = FINAL_STATUSES
 DONE_THIS_PASS = "done this pass"  # _flatten: the symbol was already flattened this pass
+UNJUDGED = "unjudged"  # _flatten, today_only: a broker read failed this pass (#265)
 
 NY = ZoneInfo("America/New_York")
 POLL_S = 15
@@ -170,8 +175,9 @@ class Reconciler:
         self.check_only = check_only
         # flat_now: every pass is a flat-by pass, whatever the time (pipeline.flatten --now)
         self.flat_now = flat_now
-        # today_only: a position or order in a symbol with no order sent today is an earlier
-        # day's (decision 8), never an orphan to flatten (pipeline.flatten's CLI, #135 review)
+        # today_only: a position or order that no order sent today explains, matched by
+        # order (#265), is an earlier day's (decision 8), never an orphan to flatten
+        # (pipeline.flatten's CLI, #135 review)
         self.today_only = today_only
         self.cancel_sent: set[str] = set()  # entries whose cancel was sent in this pass
         self.flat_by_mode = False  # this pass flattens today's positions (#135)
@@ -192,6 +198,14 @@ class Reconciler:
         self.flattened: set[str] = set()  # symbols flattened in this pass
         self.limits_by_cid: dict[str, Decimal] = {}
         self.earlier_day: set[str] = set()  # symbols an earlier day's order may hold
+        # the closes this reconciler placed itself (their Alpaca-made ids): today_only counts
+        # them as today's on later passes (#265). In memory: another process's close, or one
+        # whose reply was unclear, is not known here and holds its symbol (fail closed)
+        self.own_closes: set[str] = set()
+        # today_only: symbols this pass could not judge (a broker read failed): nothing in them
+        # is cancelled or closed this pass, and no block is written for it (the pass is
+        # incomplete and alerts; the next pass judges again)
+        self.unjudged: set[str] = set()
         self.known_cids: set[str] = set()
         self.report: dict[str, Any] = {}
 
@@ -344,6 +358,7 @@ class Reconciler:
     def _run(self, now: datetime) -> None:
         self.flattened: set[str] = set()
         self.cancel_sent = set()
+        self.unjudged = set()
         reads = self.report["read_errors"]
         try:  # the reconciler's own client, verified every pass (#155 review)
             self.broker.verify_paper_account()
@@ -365,6 +380,11 @@ class Reconciler:
         approved = _approved_orders(entries)
         self.limits_by_cid = _limit_prices(entries)
         listing = positions = None
+        sent_today = {cid: o for cid, o in orders.items()
+                      if o.sent and o.approved_at.astimezone(NY).date() == today}
+        # today_only (#265): today's orders looked up before AND after the positions read
+        # (held_by_today), and judged before anything in this pass can act
+        before = self._lookup_today(sent_today) if self.today_only else None
         try:
             listing = self.broker.list_open_orders_checked()
         except BrokerError as exc:
@@ -377,10 +397,8 @@ class Reconciler:
         except BrokerError as exc:
             reads.append(f"positions: {exc}")
         if self.today_only:
-            sent_today = {o.symbol for o in orders.values()
-                          if o.sent and o.approved_at.astimezone(NY).date() == today}
-            seen = set(positions or {}) | {o["symbol"] for o in (listing or {}).get("orders", [])}
-            self.earlier_day |= seen - sent_today
+            after = self._lookup_today(sent_today)
+            self._not_todays(orders, sent_today, before, positions, after, listing)
 
         # unreadable orders: block and alert; never act on them (#246)
         for u in (listing or {}).get("unreadable", []):
@@ -475,6 +493,81 @@ class Reconciler:
                                             for x in owners.get(o["symbol"], [])],
                               "an orphan order", now)
 
+    def _lookup_today(self, sent_today: dict[str, OrderState]) -> dict[str, dict | None] | None:
+        """today_only: each order sent today, looked up with its legs. None when a lookup
+        failed (a read error: the pass is incomplete, and _not_todays acts on nothing)."""
+        found: dict[str, dict | None] = {}
+        for cid in sent_today:
+            try:
+                found[cid] = self.broker.get_order_by_client_id(cid)
+            except BrokerError as exc:
+                self.report["read_errors"].append(f"lookup {cid}: {exc}")
+                return None
+        return found
+
+    def _not_todays(self, orders: dict[str, OrderState], sent_today: dict[str, OrderState],
+                    before: dict[str, dict | None] | None, positions: dict[str, dict] | None,
+                    after: dict[str, dict | None] | None, listing: dict | None) -> None:
+        """today_only (#265): add to earlier_day every symbol at the broker holding something
+        no order sent today explains, matched BY ORDER, never by symbol (run_day's start-of-day
+        check, #257):
+          - a position, unless it is long and no larger than what today's orders still hold
+            (held_by_today). Partly explained is unexplained: the whole symbol is held;
+          - an open order, unless it is an order sent today (its client_order_id, same
+            symbol), one of their bracket legs, or a close this reconciler placed itself in
+            this process (own_closes). Any other close (another process's, or one whose reply
+            was unclear) has an Alpaca-made id nothing records: it holds its symbol (fail
+            closed);
+          - an open order that cannot be read.
+        In a symbol with an order sent today (an earlier day's leftover beside today's trade)
+        each such thing is also blocked and alerted here: no other path is sure to. In any
+        other symbol the usual paths block it (an orphan, an earlier day's symbol).
+
+        If any of these reads failed (today's lookups, the positions, the open orders), this
+        pass cannot judge: every symbol at the broker that it saw, and every symbol in the
+        journal's orders (all a later step of this pass could act on: flatten_symbol reads
+        the broker again by itself), goes into `unjudged`. Nothing in them is cancelled or
+        closed this pass (fail closed), and no block is written for a failed read: the pass is
+        incomplete and alerts, and the next one judges again."""
+        at_broker = ({p for p in positions or {}}
+                     | {o["symbol"] for o in (listing or {}).get("orders", [])}
+                     | {u.get("symbol") for u in (listing or {}).get("unreadable", [])
+                        if u.get("symbol")})
+        if before is None or after is None or positions is None or listing is None:
+            self.unjudged |= at_broker | {o.symbol for o in orders.values()}
+            return
+        traded = {o.symbol for o in sent_today.values()}
+        held, leg_ids = held_by_today(sent_today, before, after)
+        for sym, pos in (positions or {}).items():
+            mine = held.get(sym, Decimal(0))
+            try:
+                if pos.get("side") == "long" and Decimal(str(pos["qty"])) <= mine:
+                    continue
+            except (KeyError, TypeError, ValueError, ArithmeticError):
+                pass  # unreadable: unexplained
+            self.earlier_day.add(sym)
+            if sym in traded:
+                why = (f"orders sent today explain only {mine} of them" if mine > 0
+                       else "the orders sent today in it hold none of them")
+                self._block("orphan", f"not-today-position:{sym}",
+                            f"a {pos.get('side')} position in {sym} ({pos.get('qty')} shares): "
+                            f"{why}. Nothing in {sym} is closed or cancelled: {EARLIER_DAY}",
+                            symbol=sym)
+        for o in (listing or {}).get("orders", []):
+            entry = sent_today.get(o.get("client_order_id"))
+            if ((entry is not None and entry.symbol == o["symbol"]) or o["id"] in leg_ids
+                    or o["id"] in self.own_closes):  # a close this reconciler placed
+                continue
+            self.earlier_day.add(o["symbol"])
+            if o["symbol"] in traded:
+                self._block("orphan", f"not-today-order:{o['id']}",
+                            f"an open {o['type']} {o['side']} order in {o['symbol']} "
+                            f"({o['id']}) is not an order sent today or one of its legs. "
+                            f"Nothing in {o['symbol']} is closed or cancelled: {EARLIER_DAY}",
+                            symbol=o["symbol"])
+        self.earlier_day |= {u.get("symbol") for u in (listing or {}).get("unreadable", [])
+                             if u.get("symbol")}
+
     # ---- lifecycle --------------------------------------------------------------------
     def _settle(self, o: OrderState, found: dict | None, now: datetime,
                 limit_price: Decimal | None) -> None:
@@ -561,6 +654,10 @@ class Reconciler:
 
     def _cancel_entry(self, o: OrderState, found: dict, why: str) -> None:
         """Cancel the entry (Alpaca cancels the group), then confirm by lookup and record."""
+        if o.symbol in self.unjudged:  # today_only, a failed read (#265): never blind
+            self._would(f"not cancel {o.client_order_id} ({o.symbol}) this pass: a broker "
+                        "read failed, so it cannot be judged")
+            return
         if o.symbol in self.earlier_day:
             self._block("unprotected", f"earlier-day-symbol:{o.symbol}",
                         f"{o.symbol}: would cancel an entry ({why}), but an order from an "
@@ -717,7 +814,7 @@ class Reconciler:
                     self.report["read_errors"].append(f"re-read {cid}: {exc}")
                     return
                 self._close(o, again, now)
-            elif result.state not in (CLOSING, DONE_THIS_PASS):
+            elif result.state not in (CLOSING, DONE_THIS_PASS, UNJUDGED):  # next pass
                 self._unconfirmed(cid, sym, why, f"the flatten did not complete "
                                   f"({result.state}: {result.detail})")
             return
@@ -751,6 +848,10 @@ class Reconciler:
         if sym in self.flattened:  # once per symbol per pass, whatever asked for it
             return FlattenResult(DONE_THIS_PASS, "already flattened in this pass")
         self.flattened.add(sym)
+        if sym in self.unjudged:  # today_only, a failed read (#265): never blind
+            self._would(f"not flatten {sym} this pass ({why}): a broker read failed, so it "
+                        "cannot be judged")
+            return FlattenResult(UNJUDGED, "a broker read failed this pass: not acted on")
         if sym in self.earlier_day:
             # decision 8 and the PR 5 morning rule: nothing an earlier day's order may hold
             # is closed or cancelled automatically, whatever the path (#155 review)
@@ -772,6 +873,8 @@ class Reconciler:
                                 monotonic=self.monotonic,
                                 may_act=lambda: not self._outside_session(self._now()))
         self.report["actions"].extend(result.actions)
+        if result.close_id:
+            self.own_closes.add(result.close_id)
         if result.state == OUTSIDE_SESSION:
             self._held_outside(sym, f"was flattening it ({why}; {result.detail})")
             return result
@@ -979,6 +1082,34 @@ def _limit_prices(entries: list[dict]) -> dict[str, Decimal]:
             if price is not None:
                 out[e["client_order_id"]] = price
     return out
+
+
+def held_by_today(sent_today: dict[str, OrderState], before: dict[str, dict | None],
+                  after: dict[str, dict | None]) -> tuple[dict[str, Decimal], set[str]]:
+    """#257, #265: the shares the orders sent today still hold, per symbol, by the broker's record
+    of each order (its lookup with legs) around the positions read: the entry's filled
+    quantity from the lookup BEFORE it (a lower bound) less what its legs sold by the lookup
+    AFTER it (an upper bound). A fill landing between the reads, entry or exit, can then only
+    make a position look larger than explained (a hold), never hide a leftover.
+    It trusts the journal in the conservative direction only: a trade the journal has closed
+    holds none, even if the broker still shows its fill. An order the broker does not know in
+    either lookup (or shows in another symbol) holds none either. Also the ids of those
+    orders' bracket legs, from both lookups. Pure: no broker call. Shared by run_day's
+    start-of-day check and the reconciler's today_only mode (pipeline.flatten --now)."""
+    held: dict[str, Decimal] = {}
+    legs: set[str] = set()
+    for cid, o in sent_today.items():
+        first, last = before.get(cid), after.get(cid)
+        known = [f for f in (first, last) if f is not None and f["symbol"] == o.symbol]
+        for f in known:
+            legs.update(g["id"] for g in f["legs"])
+        if len(known) < 2 or o.status == CLOSED:
+            continue
+        sold = sum((Decimal(g["filled_qty"]) for g in last["legs"]), Decimal(0))
+        left = Decimal(first["filled_qty"]) - sold
+        if left > 0:
+            held[o.symbol] = held.get(o.symbol, Decimal(0)) + left
+    return held, legs
 
 
 def _safe(fields: dict) -> dict:

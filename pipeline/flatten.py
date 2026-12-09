@@ -111,6 +111,9 @@ class FlattenResult:
     state: str
     detail: str
     actions: list[str] = field(default_factory=list)
+    # the id of the close this pass placed (DELETE /v2/positions), so the reconciler's
+    # today_only mode knows it for its own on the next pass (#265); None: no close placed
+    close_id: str | None = None
 
 
 def _working_ids(broker: Any, symbol: str, cids: Iterable[str]) -> tuple[dict, bool, bool]:
@@ -205,8 +208,10 @@ def flatten_symbol(broker: Any, symbol: str, cids: Iterable[str] = (), *,
         try:
             order = broker.close_position(symbol)
             actions.append(f"close {symbol} ({order['id']})")
-            return _await_flat(broker, symbol, f"close of {symbol} placed", actions, sleep,
-                               monotonic)
+            result = _await_flat(broker, symbol, f"close of {symbol} placed", actions, sleep,
+                                 monotonic)
+            result.close_id = order["id"]
+            return result
         except BrokerError as exc:
             actions.append(f"close {symbol} failed: {exc}")
             if exc.may_have_acted:  # never close again blindly: find out
@@ -356,8 +361,10 @@ def flatten_now(rec: Any, broker: Any, *, clock: Callable[[], datetime],
         left, alone = _today_left(broker, rec.earlier_day)
         if left == []:
             if alone:
-                write("today's positions are flat; left alone (an earlier day's, decision 8, "
-                      "check them in the Alpaca paper dashboard): " + "; ".join(alone))
+                write("nothing else of today's is open; left alone (an earlier day's, or in a "
+                      "symbol that also holds an earlier day's, today's shares there included: "
+                      "decision 8, #265. Check them in the Alpaca paper dashboard): "
+                      + "; ".join(alone))
                 return NOT_FLAT
             write("flat: no position and no open order")
             return 0

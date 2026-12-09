@@ -86,10 +86,10 @@ def test_a_restart_with_an_earlier_days_leftover_in_a_symbol_traded_today_holds(
                for b in got)
     msgs = alerts(day)
     assert any("at the broker, not from an order sent today" in m for m in msgs)
-    # SPY holds today's share AND an earlier day's: flatten --now (by symbol) is not advised
+    # SPY holds today's share AND an earlier day's: flatten --now leaves it alone (#265)
     (unwatched,) = [m for m in msgs if "will not watch or flatten" in m]
-    assert "SPY position" in unwatched and "Do NOT run python -m pipeline.flatten --now" in (
-        unwatched) and unwatched.endswith("SPY")
+    assert "SPY position" in unwatched and "close today's shares in the Alpaca" in unwatched
+    assert "--now leaves alone" in unwatched and unwatched.endswith("SPY")
 
 
 def test_the_hold_holds_again_on_the_next_restart_with_the_same_block(tmp_path, monkeypatch):
@@ -305,7 +305,7 @@ def test_a_symbol_with_a_closed_trade_today_is_not_advised_for_flatten_now(tmp_p
     assert rd.run_day(day, limits=LIMITS) == rd.HELD
     (unwatched,) = [m for m in alerts(day) if "will not watch or flatten" in m]
     assert "QQQ position" in unwatched
-    assert "Do NOT run python -m pipeline.flatten --now" in unwatched
+    assert "--now leaves alone" in unwatched
     assert unwatched.endswith("SPY")
     assert sim.writes == []
 
