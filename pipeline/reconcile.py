@@ -201,6 +201,10 @@ class Reconciler:
         # them as today's on later passes (#265). In memory: another process's close, or one
         # whose reply was unclear, is not known here and holds its symbol (fail closed)
         self.own_closes: set[str] = set()
+        # today_only: symbols this pass could not judge (a broker read failed): nothing in them
+        # is cancelled or closed this pass, and no block is written for it (the pass is
+        # incomplete and alerts; the next pass judges again)
+        self.unjudged: set[str] = set()
         self.known_cids: set[str] = set()
         self.report: dict[str, Any] = {}
 
@@ -353,6 +357,7 @@ class Reconciler:
     def _run(self, now: datetime) -> None:
         self.flattened: set[str] = set()
         self.cancel_sent = set()
+        self.unjudged = set()
         reads = self.report["read_errors"]
         try:  # the reconciler's own client, verified every pass (#155 review)
             self.broker.verify_paper_account()
@@ -392,7 +397,7 @@ class Reconciler:
             reads.append(f"positions: {exc}")
         if self.today_only:
             after = self._lookup_today(sent_today)
-            self._not_todays(sent_today, before, positions, after, listing)
+            self._not_todays(orders, sent_today, before, positions, after, listing)
 
         # unreadable orders: block and alert; never act on them (#246)
         for u in (listing or {}).get("unreadable", []):
@@ -499,7 +504,7 @@ class Reconciler:
                 return None
         return found
 
-    def _not_todays(self, sent_today: dict[str, OrderState],
+    def _not_todays(self, orders: dict[str, OrderState], sent_today: dict[str, OrderState],
                     before: dict[str, dict | None] | None, positions: dict[str, dict] | None,
                     after: dict[str, dict | None] | None, listing: dict | None) -> None:
         """today_only (#265): add to earlier_day every symbol at the broker holding something
@@ -515,14 +520,20 @@ class Reconciler:
           - an open order that cannot be read.
         In a symbol with an order sent today (an earlier day's leftover beside today's trade)
         each such thing is also blocked and alerted here: no other path is sure to. In any
-        other symbol the usual paths block it (an orphan, an earlier day's symbol). If today's
-        orders could not be looked up, every symbol at the broker is held (fail closed)."""
+        other symbol the usual paths block it (an orphan, an earlier day's symbol).
+
+        If any of these reads failed (today's lookups, the positions, the open orders), this
+        pass cannot judge: every symbol at the broker that it saw, and every symbol in the
+        journal's orders (all a later step of this pass could act on: flatten_symbol reads
+        the broker again by itself), goes into `unjudged`. Nothing in them is cancelled or
+        closed this pass (fail closed), and no block is written for a failed read: the pass is
+        incomplete and alerts, and the next one judges again."""
         at_broker = ({p for p in positions or {}}
                      | {o["symbol"] for o in (listing or {}).get("orders", [])}
                      | {u.get("symbol") for u in (listing or {}).get("unreadable", [])
                         if u.get("symbol")})
-        if before is None or after is None:
-            self.earlier_day |= at_broker
+        if before is None or after is None or positions is None or listing is None:
+            self.unjudged |= at_broker | {o.symbol for o in orders.values()}
             return
         traded = {o.symbol for o in sent_today.values()}
         held, leg_ids = held_by_today(sent_today, before, after)
@@ -642,6 +653,10 @@ class Reconciler:
 
     def _cancel_entry(self, o: OrderState, found: dict, why: str) -> None:
         """Cancel the entry (Alpaca cancels the group), then confirm by lookup and record."""
+        if o.symbol in self.unjudged:  # today_only, a failed read (#265): never blind
+            self._would(f"not cancel {o.client_order_id} ({o.symbol}) this pass: a broker "
+                        "read failed, so it cannot be judged")
+            return
         if o.symbol in self.earlier_day:
             self._block("unprotected", f"earlier-day-symbol:{o.symbol}",
                         f"{o.symbol}: would cancel an entry ({why}), but an order from an "
@@ -832,6 +847,10 @@ class Reconciler:
         if sym in self.flattened:  # once per symbol per pass, whatever asked for it
             return FlattenResult(DONE_THIS_PASS, "already flattened in this pass")
         self.flattened.add(sym)
+        if sym in self.unjudged:  # today_only, a failed read (#265): never blind
+            self._would(f"not flatten {sym} this pass ({why}): a broker read failed, so it "
+                        "cannot be judged")
+            return FlattenResult("held", "a broker read failed this pass: not acted on")
         if sym in self.earlier_day:
             # decision 8 and the PR 5 morning rule: nothing an earlier day's order may hold
             # is closed or cancelled automatically, whatever the path (#155 review)

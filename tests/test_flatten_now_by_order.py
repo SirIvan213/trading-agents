@@ -24,7 +24,7 @@ from tests.test_reconcile import (
     sent,
     stray,
 )
-from tools.broker import AlpacaPaperBroker
+from tools.broker import AlpacaPaperBroker, BrokerError
 
 CLOSE_SPY = ("DELETE", "/v2/positions/SPY")
 
@@ -188,7 +188,7 @@ def test_a_failed_lookup_of_todays_order_acts_on_nothing(acct):
                       monotonic=itertools.count().__next__)
     report = r.pass_once()
     assert report["complete"] is False
-    assert "SPY" in r.earlier_day and sim.writes == []
+    assert "SPY" in r.unjudged and sim.writes == []
 
 
 def test_reconcile_once_never_flattens_a_mixed_symbol_outside_the_flat_by(acct):
@@ -215,3 +215,126 @@ def test_run_day_itself_still_acts_by_its_own_start_check(acct):
                       sleep=lambda s: None, monotonic=itertools.count().__next__)
     r.pass_once()
     assert sim.positions == {}
+
+
+# ================= review: a broker read that fails mid-pass =================
+
+def reconciler(acct, **kw):
+    sim, faulty, broker, j, clock = acct
+    return rc.Reconciler(j, broker, clock=clock, limits=LIMITS, today_only=True,
+                         alert=lambda m: None, sleep=lambda s: None,
+                         monotonic=itertools.count().__next__, **kw)
+
+
+def fail_first(broker, monkeypatch, name):
+    real = getattr(broker, name)
+    calls = {"n": 0}
+
+    def f(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise BrokerError("simulated read failure")
+        return real(*a, **k)
+
+    monkeypatch.setattr(broker, name, f)
+
+
+def test_a_failed_open_orders_read_cancels_nothing_in_a_mixed_symbol(acct, monkeypatch):
+    """Review blocker 1: with the listing unread, the flatten's own re-read would have
+    cancelled an earlier day's working entry beside today's position."""
+    sim, faulty, broker, j, clock = acct
+    holding(sim, j, clock)
+    old = sim.add_entry("yesterdays-spy", symbol="SPY")
+    fail_first(broker, monkeypatch, "list_open_orders_checked")
+    r = reconciler(acct, flat_now=True)
+    report = r.pass_once()
+    assert report["complete"] is False and sim.writes == [] and old["status"] == "new"
+    assert "SPY" in r.unjudged and blocks(j) == []  # a failed read never leaves a block
+    r.pass_once()  # the next pass reads everything: judged, blocked, still not touched
+    assert spy_writes(sim) == []
+    assert f"not-today-order:{old['id']}" in {b["key"] for b in blocks(j)}
+
+
+def test_a_failed_positions_read_closes_nothing(acct, monkeypatch):
+    """Review blocker 2: today's order the journal calls rejected but the broker filled, an
+    earlier day's 5 SPY beside it, and the positions read fails: nothing is closed."""
+    sim, faulty, broker, j, clock = acct
+    cid = sent(j, at=clock.t - timedelta(minutes=30))
+    j.record_order_event(cid, "rejected", clock.t - timedelta(minutes=29), reason="x")
+    sim.add_entry(cid)
+    sim.fill(cid)
+    sim.positions["SPY"] += 5
+    fail_first(broker, monkeypatch, "list_positions")
+    r = reconciler(acct, flat_now=True)
+    assert r.pass_once()["complete"] is False
+    assert sim.writes == [] and sim.positions == {"SPY": 6}
+
+
+def test_a_failed_after_lookup_acts_on_nothing(acct, monkeypatch):
+    sim, faulty, broker, j, clock = acct
+    holding(sim, j, clock)
+    real = broker.get_order_by_client_id
+    calls = {"n": 0}
+
+    def second_fails(cid):
+        calls["n"] += 1
+        if calls["n"] == 2:  # the lookup after the positions read
+            raise BrokerError("simulated read failure")
+        return real(cid)
+
+    monkeypatch.setattr(broker, "get_order_by_client_id", second_fails)
+    r = reconciler(acct, flat_now=True)
+    assert r.pass_once()["complete"] is False
+    assert sim.writes == [] and "SPY" in r.unjudged
+
+
+def test_now_keeps_trying_after_a_failed_read_and_then_flattens_todays(acct, tmp_path,
+                                                                       monkeypatch):
+    """A failed read holds nothing for good: --now's next pass flattens today's position."""
+    sim, faulty, broker, j, clock = acct
+    holding(sim, j, clock)
+    fail_first(broker, monkeypatch, "list_positions")
+    assert now(acct, tmp_path) == 0 and sim.positions == {}
+    assert blocks(j) == []
+
+
+def test_an_unclear_close_reply_holds_the_symbol_next_pass(acct):
+    """The close's reply cannot be read (#196): its id is unknown, so the next pass cannot
+    tell it from a stray order and holds SPY (fail closed); nothing is closed again."""
+    sim, faulty, broker, j, clock = acct
+    holding(sim, j, clock)
+    sim.close_fills = False
+    sim.close_reply_broken = True
+    r = reconciler(acct, flat_now=True)
+    r.pass_once()
+    assert sim.writes.count(CLOSE_SPY) == 1 and not r.own_closes
+    r.pass_once()
+    assert sim.writes.count(CLOSE_SPY) == 1 and "SPY" in r.earlier_day
+
+
+def test_reconcile_check_on_a_mixed_symbol_offers_nothing(acct):
+    """pipeline.reconcile --check (check_only, today_only, not the flat-by)."""
+    sim, faulty, broker, j, clock = acct
+    holding(sim, j, clock)
+    sim.positions["SPY"] += 5
+    before = j.path.read_bytes()
+    r = reconciler(acct, check_only=True)
+    report = r.pass_once()
+    assert not any(w.startswith("flatten SPY") for w in report["would"])
+    assert any("not-today" in w or "block new entries" in w for w in report["would"])
+    assert sim.writes == [] and j.path.read_bytes() == before
+
+
+def test_run_days_reconciler_makes_no_today_only_lookups(acct, monkeypatch):
+    """Without today_only (run_day, after its start-of-day check) the pass is as before:
+    no extra lookups, nothing unjudged."""
+    sim, faulty, broker, j, clock = acct
+    holding(sim, j, clock)
+    real = broker.get_order_by_client_id
+    looked: list[str] = []
+    monkeypatch.setattr(broker, "get_order_by_client_id",
+                        lambda cid: looked.append(cid) or real(cid))
+    r = rc.Reconciler(j, broker, clock=clock, limits=LIMITS, alert=lambda m: None,
+                      sleep=lambda s: None, monotonic=itertools.count().__next__)
+    r.pass_once()
+    assert len(looked) == 1 and r.unjudged == set()

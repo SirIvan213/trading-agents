@@ -361,8 +361,10 @@ def flatten_now(rec: Any, broker: Any, *, clock: Callable[[], datetime],
         left, alone = _today_left(broker, rec.earlier_day)
         if left == []:
             if alone:
-                write("today's positions are flat; left alone (an earlier day's, decision 8, "
-                      "check them in the Alpaca paper dashboard): " + "; ".join(alone))
+                write("nothing else of today's is open; left alone (an earlier day's, or in a "
+                      "symbol that also holds an earlier day's, today's shares there included: "
+                      "decision 8, #265. Check them in the Alpaca paper dashboard): "
+                      + "; ".join(alone))
                 return NOT_FLAT
             write("flat: no position and no open order")
             return 0
