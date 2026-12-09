@@ -1,0 +1,17 @@
+# trading-agents: start run_day at 09:25 New York, Monday to Friday (#298 PR 7). A template;
+# only Ivan installs and enables it (CLAUDE.md rule 6). Holidays and early closes are
+# run_day's own business (tools/market_calendar.py): on a holiday it journals and exits 0.
+
+[Unit]
+Description=trading-agents run_day at 09:25 New York, Mon-Fri
+
+[Timer]
+OnCalendar=Mon..Fri 09:25 America/New_York
+AccuracySec=1s
+# A server that was down at 09:25 starts run_day when it comes back, through the same
+# start-of-day check.
+Persistent=true
+Unit=ta-run-day.service
+
+[Install]
+WantedBy=timers.target

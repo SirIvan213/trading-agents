@@ -1,0 +1,47 @@
+# trading-agents: one trading day on the Alpaca PAPER account (#298 PR 7).
+# A template. Only Ivan installs and enables it (CLAUDE.md rule 6): a Claude Code session never
+# installs, enables, starts, restarts or resets it. Install as a systemd --user unit of the
+# `trader` user, with linger: docs/server_setup.md. %h is that user's home.
+#
+# Started by ta-run-day.timer (Mon-Fri 09:25 New York). Ivan may also start it by hand after a
+# failure: `systemctl --user start ta-run-day.service` (rule 6). Never run two runners: the
+# laptop's Task Scheduler tasks are disabled before this timer is enabled.
+
+[Unit]
+Description=trading-agents run_day (Alpaca PAPER)
+# At most 3 starts in 2 hours, the first one included. Past that the unit stays failed until
+# Ivan runs `systemctl --user reset-failed ta-run-day.service`. Each start goes through the
+# start-of-day check (HELD, exit 5).
+# OnFailure pages on every failure: each crash before its automatic restart too (systemd's
+# default RestartMode=normal goes through the failed state), and a refusal (2), another
+# run_day (4) or a held day (5), on top of run_day's own alert.
+StartLimitIntervalSec=2h
+StartLimitBurst=3
+OnFailure=ta-alert@%n.service
+
+[Service]
+Type=exec
+WorkingDirectory=%h/trading-agents
+ExecStart=%h/trading-agents/.venv/bin/python -m pipeline.run_day --scheduled --send
+# No console: config/limits.json must say "approval_mode": "auto_paper" (paper only); in
+# manual mode run_day refuses to start (exit 2) and alerts (#298 PR 1).
+StandardInput=null
+Environment=PYTHONUNBUFFERED=1
+# Secrets come from .env (chmod 600), read by run_day itself: never an Environment= line or an
+# EnvironmentFile= here.
+
+# A crash (exit 1, or killed by a signal such as the OOM killer) restarts after 60 s. These
+# never restart: 2 refused, 3 dry run, 4 another run_day is running, 5 held, 6 stopped.
+Restart=on-failure
+RestartSec=60
+RestartPreventExitStatus=2 3 4 5 6
+# 6: stopped by SIGTERM (systemctl stop, ta-flatten-now, ta-run-day-deadline.timer), the
+# Ctrl+C path: a last reconcile pass and an alert if anything is still open. A stop is not a
+# failure, and a stop never restarts.
+SuccessExitStatus=6
+KillSignal=SIGTERM
+# Still running 120 s after the stop's SIGTERM: SIGKILL. The unit fails (OnFailure pages) but
+# never restarts after a stop. Only a kill systemd did not ask for (the OOM killer) restarts.
+TimeoutStopSec=120
+# No RuntimeMaxSec: it counts from each start, so a late catch-up start (Persistent=true) would
+# be stopped mid-session. The wall-clock stop is ta-run-day-deadline.timer at 16:25 New York.

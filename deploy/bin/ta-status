@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# ta-status: read only (#298 PR 7). run_day's heartbeat (age and phase), STOP, the units, the
+# next timer runs, and python -m pipeline.flatten --check. It changes nothing.
+set -uo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../.." && pwd)"
+PY="$ROOT/.venv/bin/python"
+
+echo "== run_day heartbeat"
+"$PY" -I - "$ROOT/journal/state/run_day.heartbeat.json" <<'PYEOF'
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+path = Path(sys.argv[1])
+try:
+    beat = json.loads(path.read_text(encoding="utf-8"))
+    at = datetime.fromisoformat(beat["at"])
+    age = (datetime.now(timezone.utc) - at).total_seconds()
+except FileNotFoundError:
+    print("no heartbeat file: run_day has not run on this server")
+    raise SystemExit(0)
+except (OSError, ValueError, KeyError, TypeError) as exc:
+    print(f"the heartbeat cannot be read ({type(exc).__name__})")
+    raise SystemExit(0)
+print(f"phase: {beat.get('phase')}   at: {beat['at']}   ({age:.0f} s ago)   pid: {beat.get('pid')}")
+for key in ("reconciled_at", "reconcile_pass_started_at"):
+    if beat.get(key):
+        print(f"{key}: {beat[key]}")
+PYEOF
+
+echo
+echo "== STOP"
+if [ -e "$ROOT/config/STOP" ] || [ -L "$ROOT/config/STOP" ]; then
+    echo "SET: no new entries (ta-resume clears it)"
+else
+    echo "not set"
+fi
+
+echo
+echo "== units"
+for unit in ta-run-day.service ta-ui.service; do
+    printf '%-22s %s\n' "$unit" "$(systemctl --user is-active "$unit" 2>/dev/null)"
+done
+systemctl --user --no-pager list-units --failed 'ta-*'
+echo
+systemctl --user --no-pager list-timers --all 'ta-*'
+
+echo
+echo "== flat-by (pipeline.flatten --check, read only)"
+cd "$ROOT" && "$PY" -m pipeline.flatten --check

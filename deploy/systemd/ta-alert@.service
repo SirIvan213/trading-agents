@@ -1,0 +1,14 @@
+# trading-agents: one urgent phone message that unit %i failed (#298 PR 7). A template; only
+# Ivan installs it. Started by the other units' OnFailure=ta-alert@%n.service. It has no
+# OnFailure of its own, so a failed alert never loops.
+
+[Unit]
+Description=trading-agents alert: %i failed
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/trading-agents
+ExecStart=%h/trading-agents/.venv/bin/python -m pipeline.watchdog --unit-failed %i
+StandardInput=null
+Environment=PYTHONUNBUFFERED=1
+TimeoutStartSec=2min
