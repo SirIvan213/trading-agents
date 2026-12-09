@@ -18,9 +18,10 @@ only what is different on the server.
   restarts or resets them, and no Claude Code session runs on the server.
 - **Rule 6 covers the server.** Billed calls are pre-approved when `ta-run-day.timer` starts
   run_day, when systemd restarts it under its policy, or when you start the unit by hand
-  (`systemctl --user start ta-run-day.service`) after a failure (a crash or a held day, not a
-  stop you or the deadline asked for) or after a reboot you did not make, such as the
-  provider's maintenance. Every such start goes through the start-of-day broker check. Typing
+  (`systemctl --user start ta-run-day.service`) after a failure (a crash, a held day, or a
+  refusal to start you have fixed; not a stop you or the deadline asked for, and not another
+  run_day already running) or after a reboot you did not make, such as the provider's
+  maintenance. Every such start goes through the start-of-day broker check. Typing
   `python -m pipeline.run_day --scheduled` yourself is not covered.
 
 **What runs (all times New York):**
@@ -382,8 +383,12 @@ The UI's Live page shows the same.
 - **healthchecks.io** (email): the pings stopped (the server, its network or the watchdog is
   down), or a fail ping came (a unit failed, or the watchdog found a problem).
 
-**After a failure** (a crash or a held day, not a stop you or the deadline asked for),
-**starting run_day again** is your call:
+**After a failure** (a crash, a held day, or a refusal to start you have fixed; not a stop you
+or the deadline asked for, and not another run_day already running), **starting run_day
+again** is your call. After a refusal to start (exit 2), fix its cause first:
+`journalctl --user -u ta-run-day.service --since today` shows why it refused. After exit 4,
+another run_day is already running: find it with `ta-status` rather than starting a second.
+To start it again:
 
 ```bash
 systemctl --user reset-failed ta-run-day.service   # needed once the start limit was hit
@@ -467,8 +472,8 @@ passed on at least one of the two days:
    the first 90 seconds may still send one success ping first). Then start it again by hand
    (`systemctl --user start ta-run-day.service`). The kill is a stop you asked for, not a
    crash, so rule 6's standing approval does not cover this start: it is a manual run, which
-   you approve yourself for the rehearsal day. It goes through the start-of-day check, the
-   watchdog says it looks healthy again, and the check turns green.
+   you have approved for the rehearsal days, Dec 15–16, only. It goes through the start-of-day
+   check, the watchdog says it looks healthy again, and the check turns green.
 
 Also check once, after the close: `ta-flatten-now --yes` ends with exit 5 (market closed:
 nothing was done at the broker), then `ta-resume`, since it set STOP; and
