@@ -432,27 +432,36 @@ deal with it during the session, then resolve the block.
 |---|---|
 | 0 | Flat: no position and no open order. |
 | 1 | Not flat: something is left (an earlier day's position, or the market closed first). Check the dashboard. |
-| 2 | Refused: config, `paper`, keys, or the paper account check. |
+| 2 | Refused: config, `paper`, keys, or the paper account check; or a usage error. |
 | 4 | Refused: run_day is running and watching. |
 | 5 | Refused: the market is closed. |
+| 6 | With `--if-past-flat-by`: today's flat-by has not passed yet. Nothing was done. |
 
 ### Optional backstop task
 
 If run_day dies in the afternoon, nothing flattens at the flat-by. You can create a second
-task yourself that runs `--now` two minutes after the flat-by. A Claude Code session never
-creates or changes it.
+task yourself that runs `--now --if-past-flat-by` twice a weekday and acts only after the
+flat-by. A Claude Code session never creates or changes it.
 
 - **Create Task...**, name `trading-agents flatten backstop`, **Run only when user is logged
   on**.
-- **Triggers**: Weekly, Monday to Friday, at **12:57:00 PM** Pacific (3:57 PM New York). For
-  each early close, add a **One time** trigger at **9:57:00 AM** Pacific (12:57 PM New York):
-  2026-11-27, 2026-12-24, 2027-11-26, 2028-07-03, 2028-11-24 (`tools/market_calendar.py`,
-  `EARLY_CLOSES`). Check **Stop task if it runs longer than 10 minutes**.
+- **Triggers**: two Weekly triggers, Monday to Friday, at **9:57:00 AM** and **12:57:00 PM**
+  Pacific (12:57 and 3:57 PM New York). Check **Stop task if it runs longer than 10 minutes**.
 - **Actions**: Program `C:\Users\ivanp\trading-agents\.venv\Scripts\python.exe`, arguments
-  `-m pipeline.flatten --now`, start in `C:\Users\ivanp\trading-agents`.
+  `-m pipeline.flatten --now --if-past-flat-by`, start in `C:\Users\ivanp\trading-agents`.
 
-On a normal day its "Last Run Result" is 0x4 (run_day was watching) or 0x0 (already flat).
-0x1 means look at the dashboard. On a holiday it is 0x5.
+`--if-past-flat-by` makes `--now` act only once today's flat-by has passed: the configured
+`flat_by` (15:55 New York by default), or at most 12:55 on an early close, from the NYSE
+calendar. Before that it does nothing, before any broker call, and exits 6. So the 12:57 run
+does nothing on a normal day and is the backstop on an early close (`tools/market_calendar.py`,
+`EARLY_CLOSES`), with no dates to keep in the task. Keep the 3:57 PM New York trigger after the
+configured `flat_by`: with a `flat_by` later than 15:57, that run would exit 6 and the backstop
+would never act.
+
+On a normal day its "Last Run Result" is 0x6 at 12:57, then 0x4 (run_day was watching) or 0x0
+(already flat) at 15:57. 0x1 means look at the dashboard. On a holiday it is 0x5. On an early
+close the 15:57 run comes after the 13:00 close and ends as 0x5, which hides the 12:57 run's
+result: check the task's **History** for that run (0x0, 0x4, or 0x1 = look at the dashboard).
 
 ## Exit codes
 
