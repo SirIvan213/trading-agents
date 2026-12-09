@@ -409,6 +409,13 @@ On a normal day its "Last Run Result" is 0x4 (run_day was watching) or 0x0 (alre
 | 3 | Dry run (no `--scheduled`): nothing was called. |
 | 4 | Another run_day is already running. |
 | 5 | Held: an order from an earlier day may still hold a position, the broker holds a position or order no order sent today explains, or the broker could not be checked. A block was written. Nothing was closed. |
+| 6 | Stopped: Ctrl+C, or a stop signal (`systemctl stop` on a server). run_day made its last reconcile pass (or alerted that it may not have completed) and alerted if anything is still open. It no longer watches the account and will not flatten at the flat-by. |
+
+**No console, manual mode.** run_day refuses to start (2) with an alert, MANUAL ACTION NEEDED,
+when `approval_mode` is `"manual"` and it has no interactive console to answer tickets in (a
+service, such as systemd on a server). Use `"auto_paper"` there. If the limits are switched to
+manual during such a run, each ticket is declined at once with an alert. The Task Scheduler
+task opens a console, so this never applies to it.
 
 Task Scheduler shows the last exit code as "Last Run Result" (0x0, 0x2 ...).
 
@@ -489,8 +496,9 @@ Start the UI and keep **http://127.0.0.1:8765/#/live** open:
    already showing is answered but refused at the re-check. No order is approved. To keep trading but approve by hand
    again, set `"approval_mode": "manual"` instead.
 2. **Stop run_day:** press Ctrl+C in its window, or End the task in Task Scheduler. Ctrl+C
-   lets it make a last reconcile pass and alert if anything is still open. A stopped run_day
-   flattens nothing at the flat-by.
+   lets it make a last reconcile pass and alert if anything is still open, then it alerts that
+   it stopped, journals `run_day_end` and exits 6. End task kills it without that last pass.
+   A stopped run_day flattens nothing at the flat-by.
 3. **Close what is open,** right away: run `python -m pipeline.flatten --now` while the
    market is open, or close it in the Alpaca paper dashboard. Nothing is held overnight on
    purpose, so make sure the account is flat.
