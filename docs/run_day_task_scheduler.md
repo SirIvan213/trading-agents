@@ -195,9 +195,62 @@ order ids or file paths: those are removed before sending. For the full ticket, 
 the console as usual. The phone only tells you a ticket is waiting.
 
 **What it cannot tell you.** run_day cannot report its own death: if the process is killed or
-the PC sleeps, no notification comes. Watch the heartbeat (above) or the UI's Live page. A
-separate watchdog, run on its own timer, that notifies when the heartbeat is stale during
-market hours, is planned for the server setup.
+the PC sleeps, no notification comes. Watch the heartbeat (above) or the UI's Live page.
+
+### The watchdog (`python -m pipeline.watchdog`)
+
+A separate, short process for the Linux server, where its own timer runs it every 2 minutes
+on weekdays. (On Windows its plain read of the heartbeat could briefly block run_day's
+rewrite, so it is not meant to run there.) It is read only: it makes no broker call and no
+billed call, takes no lock and writes no journal entry. It reads run_day's heartbeat once per
+run. From the scan time to the close of a session day, it sends an urgent notification when:
+- there is no heartbeat from today ("run_day is not running"), or it cannot be read;
+- the heartbeat is more than 90 seconds old ("run_day may have died");
+- run_day was stopped (phase `stopped`). With `config/STOP` set, this is sent once at high
+  priority instead, since you stopped it yourself;
+- with a broker, the reconciler has not completed a pass for 2 minutes. It does not alert
+  while a pass is under way (a flat-by pass waits for its fills; up to 5 minutes), or in the
+  first 2 minutes after run_day (re)started.
+
+It cannot see a run_day whose main thread hangs while its background heartbeat keeps
+beating. With a broker, the reconciler check usually catches that.
+
+It stays quiet outside that window, on a holiday, and once run_day's day has ended. It sends
+a problem again at most every 15 minutes (it remembers in `journal/state/watchdog.json`).
+After a problem it sends one more notification:
+- "run_day looks healthy again" (normal) when run_day's heartbeat is fresh again;
+- "run_day ended its day after a problem" (high) when run_day has ended its day since (held,
+  an error, a cap). Read its last alert: nothing is watching the account now;
+- "problem never cleared" (high) when the close came first. Check that the account is flat.
+
+On Linux it also warns, at most hourly, when the server's clock is not synchronized, and
+daily when the market calendar does not cover the year.
+
+**healthchecks.io (optional).** Set `HEALTHCHECKS_URL` in `.env` to a check's ping URL
+(`https://hc-ping.com/<uuid>`). Every run then pings it with an empty GET, which carries no
+data:
+- a success ping when nothing is wrong;
+- a fail ping when run_day looks dead, stopped or not started, or its reconciler is stale
+  (and once at the close if that was never cleared).
+
+healthchecks.io's "up" email after a close is not an all-clear: it only means the server is
+alive. The phone's last watchdog notification says how the problem ended.
+
+A `HEALTHCHECKS_URL` that is not a healthchecks.io ping URL is refused. The pings are then
+off, but notifications still go out, plus one hourly notification saying it was refused.
+
+If the server itself goes down, the pings stop and healthchecks.io notifies you; nothing on
+the server can. Give the check a cron schedule matching the watchdog's timer
+(`*/2 9-16 * * 1-5`, time zone `America/New_York`) and a grace time of 10 minutes. The
+server guide sets this up.
+
+| Command | What it does |
+|---|---|
+| `python -m pipeline.watchdog` | One check (what the timer runs). Always exits 0. |
+| `python -m pipeline.watchdog --test` | One test notification and one success ping. 0 sent, 1 failed, 2 nothing configured or a refused `HEALTHCHECKS_URL`. |
+| `python -m pipeline.watchdog --unit-failed NAME` | For systemd's `OnFailure=`: an urgent "unit failed" notification and a fail ping. |
+
+Neither the topic nor the ping URL is ever printed.
 
 ## Automatic approval on paper (`auto_paper`)
 

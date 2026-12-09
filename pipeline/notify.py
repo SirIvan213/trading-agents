@@ -130,8 +130,13 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None  # urllib then raises HTTPError for the 3xx reply
 
 
-def _default_open(req: urllib.request.Request, timeout: float) -> Any:
+def open_no_redirect(req: urllib.request.Request, timeout: float) -> Any:
+    """Open `req` with a timeout and no redirect (a 3xx raises HTTPError). Also used by the
+    watchdog's healthchecks.io ping (pipeline/watchdog.py)."""
     return urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout)
+
+
+_default_open = open_no_redirect
 
 
 def _header(text: str) -> str:
