@@ -40,6 +40,16 @@ With limits.approval_mode "auto_paper" (#285; paper true, never with a live flag
 REFUSED) run_day answers the tickets itself: each is still printed and journaled, and every
 check after the answer is unchanged (pipeline.order_flow.AutoPaperApprover).
 
+Without an interactive console (a systemd service: stdin is not a terminal) nobody can answer
+a ticket, so run_day refuses to start in approval_mode manual and alerts (exit 2). If the
+limits are switched to manual during such a run, each ticket is declined at once, with an
+alert, instead of waiting for an answer that cannot come.
+
+Ctrl+C, or a stop signal (SIGTERM, which `systemctl stop` sends), stops run_day the same way:
+the reconciler's last pass, an alert if anything is still open, an alert that run_day stopped,
+a `run_day_end` entry and the heartbeat phase "stopped". It exits STOPPED (6). A stopped
+run_day no longer watches the account and does not flatten at the flat-by.
+
 A heartbeat file (journal/state/run_day.heartbeat.json) is rewritten at every step and, by a
 background thread, at least every HEARTBEAT_S seconds of real time, during decisions too: a
 heartbeat older than that means run_day stopped. Alerts are a console line and a journal
@@ -61,6 +71,7 @@ import argparse
 import importlib
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -110,7 +121,7 @@ from pipeline.order_flow import (
 from pipeline.reconcile import POLL_S as RECONCILE_POLL_S
 from pipeline.reconcile import STALE_S as RECONCILE_STALE_S
 from pipeline.reconcile import Reconciler
-from pipeline.terminal import WatchedTerminal
+from pipeline.terminal import NO_ANSWER, WatchedTerminal
 from tools.atomic_write import atomic_write_text
 from tools.broker import ACTION_LOCK, BrokerError
 from tools.config import AUTO_PAPER_APPROVAL
@@ -129,6 +140,7 @@ REFUSED = 2
 NOT_SCHEDULED = 3
 ALREADY_RUNNING = 4
 HELD = 5
+STOPPED = 6  # Ctrl+C or a stop signal (SIGTERM) during the run
 
 HEARTBEAT_S = 30.0
 CLOSE_WARNING = timedelta(minutes=3)  # not flat this long before the close: alert (#135)
@@ -196,6 +208,13 @@ class Day:
     # NULL_NOTIFIER (off) unless the live build found an accepted NTFY_TOPIC
     notifier: Any = NULL_NOTIFIER
     trade_watch: Any | None = None  # with a broker: the fills and closes job (TradeWatch)
+    # A human can answer a ticket here: an interactive console. False under a service
+    # (systemd: stdin is not a terminal): run_day then refuses approval_mode manual.
+    # (The default is for tests: the live build, _build_live, always sets it.)
+    console: bool = True
+    owns_day: bool = False  # this process holds the single-instance lock
+    started_day: date | None = None  # the run_day_start entry was journaled for this day
+    ended: bool = False  # _end journaled run_day_end
 
     @property
     def feed(self) -> str | None:
@@ -365,6 +384,11 @@ def decide_one(day: Day, symbol: str, limits: Any) -> str | None:
     asker = day.terminal.asker(lambda: due["at"], day.clock)
 
     def ask(prompt: str) -> str:  # #207: the phone hears of a ticket as it is asked
+        if not day.console:  # switched to manual during a run without a console
+            day.alert(f"approval_mode is manual but run_day has no console: the {symbol} "
+                      "ticket is declined, nobody can answer it. Set approval_mode "
+                      "auto_paper (paper only), or run run_day from a console")
+            return NO_ANSWER
         try:
             day.notifier.post(ticket_message(
                 symbol, due["at"].astimezone(NY).strftime("%H:%M:%S ET")))
@@ -750,12 +774,61 @@ def skipped_today(journal: Journal, today: date) -> set[str]:
 # ------------------------------------------------------------------------------------------
 
 def run_day(day: Day, *, limits: Any | None = None) -> int:
-    """Run one trading day. Returns an exit code (OK, REFUSED, ALREADY_RUNNING, HELD). At
-    the end it waits at most notify.CLOSE_WAIT_S for queued notifications to go out."""
+    """Run one trading day. Returns an exit code (OK, REFUSED, ALREADY_RUNNING, HELD,
+    STOPPED). At the end it waits at most notify.CLOSE_WAIT_S for queued notifications to go
+    out."""
     try:
         return _run_day(day, limits)
+    except KeyboardInterrupt:  # Ctrl+C, or SIGTERM through _stop_on_signal
+        return _stopped(day)
     finally:
         day.notifier.close()
+
+
+def _stopped(day: Day) -> int:
+    """STOPPED: the run was interrupted. By now _locked_day's finally tried to make the
+    reconciler's last pass and alerted if anything is still open (close_out). Say that
+    run_day stopped, end the day's record and mark the heartbeat, so the UI and a watchdog
+    see a stop, not a normal end."""
+    if not day.owns_day:  # stopped before taking the lock: another run may own the day
+        day.write("run_day was stopped before its day started")
+        return STOPPED
+    last = ("" if day.reconcile_thread is None or day.closed_out else
+            " The reconciler's last pass may not have completed.")
+    if day.ended:  # stopped after the day's end: the watch until flat already ran
+        day.alert(f"run_day was stopped (Ctrl+C or a stop signal) after its day ended.{last}")
+    else:
+        day.alert("run_day was stopped (Ctrl+C or a stop signal): it no longer watches the "
+                  "account and will not flatten at the flat-by. Check with python -m "
+                  f"pipeline.flatten --check.{last}")
+    if day.started_day is not None and not day.ended:
+        counts = _counts(day)
+        reason = "stopped (Ctrl+C or a stop signal)"
+        day.note("run_day_end", day=day.started_day.isoformat(), reason=reason, **counts)
+        day.notifier.job("summary", summary_job(day.journal, day.started_day, counts, reason))
+    day.beat("stopped")
+    return STOPPED
+
+
+def _stop_on_signal(signum: int, frame: Any) -> None:
+    """SIGTERM handler: stop exactly as Ctrl+C does. A second stop signal is ignored, so the
+    last reconcile pass can finish (systemd kills the process after TimeoutStopSec anyway). A
+    second Ctrl+C is not ignored: a human at the console can still force the exit."""
+    signal.signal(signum, signal.SIG_IGN)
+    raise KeyboardInterrupt
+
+
+def install_stop_signal() -> None:
+    """Route SIGTERM to the Ctrl+C path (the CLI only; never in tests or imports)."""
+    signal.signal(signal.SIGTERM, _stop_on_signal)
+
+
+def has_console() -> bool:
+    """True when stdin is an interactive console, where a human can answer a ticket."""
+    try:
+        return sys.stdin is not None and sys.stdin.isatty()
+    except (AttributeError, ValueError, OSError):
+        return False
 
 
 def _refused(day: Day, why: str) -> int:
@@ -779,6 +852,12 @@ def _run_day(day: Day, limits: Any | None) -> int:
         return _refused(day, "paper must be true (CLAUDE.md rule 6)")
     if day.live:  # #285: run_day is paper only (CLAUDE.md rule 6), in every approval mode
         return _refused(day, "run_day is paper only and never runs with a live flag")
+    if limits.approval_mode != AUTO_PAPER_APPROVAL and not day.console:
+        day.alert("refused to start: approval_mode is manual but run_day has no console, so "
+                  "nobody can answer a ticket. MANUAL ACTION NEEDED: set approval_mode "
+                  "auto_paper in config/limits.json (paper only), or run run_day from a "
+                  "console")
+        return REFUSED
     if limits.approval_mode == AUTO_PAPER_APPROVAL:  # #285: paper only, never with live
         why = auto_paper_refusal(limits, live=day.live)
         if why is not None:
@@ -793,6 +872,7 @@ def _run_day(day: Day, limits: Any | None) -> int:
         day.alert(f"calendar: {warning}")
     try:
         with exclusive_file_lock(day.state_dir / "run_day.lock", timeout_s=0):
+            day.owns_day = True  # stays True: _stopped runs after the lock is released
             return _locked_day(day, limits, now, today)
     except LockTimeout:
         day.write("another run_day is already running: exiting")
@@ -831,6 +911,7 @@ def _locked_day(day: Day, limits: Any, now: datetime, today: date) -> int:
         day.notifier.post(refused_message(
             f"the run_day_start entry could not be journaled: {exc}"))
         return REFUSED
+    day.started_day = today
     pulse = _Pulse(day)
     pulse.start()
     if day.broker is not None:  # the thread starts after the held check (_the_day)
@@ -1004,7 +1085,6 @@ def close_out(day: Day) -> None:
     open at the broker: run_day exits with it (MANUAL ACTION NEEDED). Once."""
     if day.reconcile_thread is None or day.closed_out:
         return
-    day.closed_out = True
     try:
         day.reconcile_thread.stop()
         reconcile_pass(day, final=True)  # one last pass at the end of the day
@@ -1019,24 +1099,33 @@ def close_out(day: Day) -> None:
     elif left is None:
         day.alert("run_day exits and the broker cannot be read: check the Alpaca paper "
                   "dashboard for open positions and orders")
+    # only now: an interrupt during the pass leaves it False, so _locked_day's finally tries
+    # once more and _stopped can say the last pass may not have completed
+    day.closed_out = True
 
 
 def _end(day: Day, today: date, reason: str) -> int:
     watch_until_flat(day, today)  # #248: with a broker, never before flat or the close
-    counts: dict[str, Any] = {}
-    if day.budget is not None:
-        try:
-            s = day.budget.snapshot()
-            counts = {k: s[k] for k in ("decisions", "tokens_used", "fmp_requests", "av_calls")}
-        except Exception as exc:  # noqa: BLE001 - the end entry is always written
-            counts = {"budget": str(exc) if isinstance(exc, CapReached)
-                      else f"unreadable ({type(exc).__name__})"}
+    counts = _counts(day)
     day.note("run_day_end", day=today.isoformat(), reason=reason, **counts)
+    day.ended = True
     day.write(f"run_day ends: {reason} {counts}")
     # #207: the day's summary, built from the journal in the notify worker
     day.notifier.job("summary", summary_job(day.journal, today, counts, reason))
     day.beat("ended")
     return OK
+
+
+def _counts(day: Day) -> dict[str, Any]:
+    """The day's counts for run_day_end (never raises)."""
+    if day.budget is None:
+        return {}
+    try:
+        s = day.budget.snapshot()
+        return {k: s[k] for k in ("decisions", "tokens_used", "fmp_requests", "av_calls")}
+    except Exception as exc:  # noqa: BLE001 - the end entry is always written
+        return {"budget": str(exc) if isinstance(exc, CapReached)
+                else f"unreadable ({type(exc).__name__})"}
 
 
 # ------------------------------------------------------------------------------------------
@@ -1058,7 +1147,7 @@ def main(argv: list[str] | None = None, *, clock: Callable[[], datetime] = wall_
     p = argparse.ArgumentParser(prog="python -m pipeline.run_day", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--scheduled", action="store_true",
-                   help="make billed calls (only the Windows Task Scheduler task passes it)")
+                   help="make billed calls (only Ivan's scheduled task passes it)")
     p.add_argument("--send", action="store_true",
                    help="send approved orders to the Alpaca PAPER account (refused unless the "
                         "reconciler and the flat-by job declare RUN_DAY_READY)")
@@ -1113,8 +1202,9 @@ def _build_live(config: RunDayConfig, *, clock: Callable[[], datetime], send: bo
     return Day(config=config, data=metered_live_data(budget, feed=feed), clients=client,
                journal=Journal(), clock=clock, sleep=time.sleep, terminal=WatchedTerminal(),
                state_dir=STATE_DIR, broker=broker, budget=budget,
-               reconcile_broker=reconcile_broker, notifier=notifier)
+               reconcile_broker=reconcile_broker, notifier=notifier, console=has_console())
 
 
 if __name__ == "__main__":
+    install_stop_signal()  # systemctl stop (SIGTERM) takes the Ctrl+C path
     sys.exit(main())
