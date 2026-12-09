@@ -1,0 +1,17 @@
+# trading-agents: the flat-by backstop (#298 PR 4, PR 7). A template; only Ivan installs and
+# enables it. If run_day died in the afternoon, nothing flattens at the flat-by: this does.
+#   0 flat · 4 run_day is watching (it flattens itself) · 5 market closed · 6 the flat-by has
+#   not passed yet: all success. 1 (not flat) or 2 (refused) fail the unit and alert.
+
+[Unit]
+Description=trading-agents flatten backstop (Alpaca PAPER)
+OnFailure=ta-alert@%n.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/trading-agents
+ExecStart=%h/trading-agents/.venv/bin/python -m pipeline.flatten --now --if-past-flat-by
+StandardInput=null
+Environment=PYTHONUNBUFFERED=1
+SuccessExitStatus=4 5 6
+TimeoutStartSec=10min

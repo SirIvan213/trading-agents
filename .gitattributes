@@ -1,0 +1,2 @@
+# deploy/ runs on the Linux server: shell scripts and unit files keep LF on every checkout.
+deploy/** text eol=lf

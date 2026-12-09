@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# ta-flatten-now: stop everything and flatten today's positions on the Alpaca PAPER account
+# (#298 PR 7). In order:
+#   1. ta-stop (config/STOP: no new entries, today and on later days until ta-resume);
+#   2. systemctl --user stop ta-run-day.service: SIGTERM, run_day's Ctrl+C path (a last
+#      reconcile pass, an alert if anything is open, exit 6). A stop never restarts it;
+#   3. python -m pipeline.flatten --now, and what its exit code means.
+# The Alpaca paper dashboard stays the last resort.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../.." && pwd)"
+PY="$ROOT/.venv/bin/python"
+
+if [ "${1:-}" != "--yes" ]; then
+    read -r -p "Stop run_day and flatten today's positions on the PAPER account now? [y/N] " answer         || answer=""
+    case "$answer" in
+        y|Y|yes|YES) ;;
+        *) echo "Nothing was done."; exit 0 ;;
+    esac
+fi
+
+"$ROOT/deploy/bin/ta-stop" || echo "WARNING: config/STOP could not be set; going on." >&2
+echo "Stopping run_day (a last reconcile pass, up to 2 minutes)..."
+if ! systemctl --user stop ta-run-day.service; then
+    echo "systemctl could not stop ta-run-day.service: flatten --now refuses (4) while it watches." >&2
+fi
+
+cd "$ROOT"
+set +e
+"$PY" -m pipeline.flatten --now
+rc=$?
+set -e
+case "$rc" in
+    0) echo "Flat: no position and no open order." ;;
+    1) echo "NOT FLAT: something is left. Check the Alpaca paper dashboard." ;;
+    2) echo "Refused (config, paper, keys or the paper account check): nothing was done. Use the Alpaca paper dashboard." ;;
+    4) echo "Refused: run_day is still running and watching. ta-status, then try again." ;;
+    5) echo "Refused: the market is closed. Nothing was done; use the Alpaca paper dashboard." ;;
+    *) echo "Exit $rc: check the Alpaca paper dashboard." ;;
+esac
+echo "STOP stays set: no new entries, today or on later days, until ta-resume."
+exit "$rc"

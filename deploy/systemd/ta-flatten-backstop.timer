@@ -1,0 +1,17 @@
+# trading-agents: the flat-by backstop at 12:57 and 15:57 New York, Monday to Friday (#298 PR 7).
+# A template; only Ivan installs and enables it. --if-past-flat-by makes the 12:57 run a no-op
+# on a normal day and the backstop on an early close; the early-close dates stay in the
+# calendar. The 15:57 run must stay after config/limits.json's flat_by (15:55 by default).
+
+[Unit]
+Description=trading-agents flatten backstop at 12:57 and 15:57 New York, Mon-Fri
+
+[Timer]
+OnCalendar=Mon..Fri 12:57 America/New_York
+OnCalendar=Mon..Fri 15:57 America/New_York
+AccuracySec=1s
+Persistent=true
+Unit=ta-flatten-backstop.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# ta-stop: stop new entries now (#298 PR 2, PR 7). It creates config/STOP, which turns trading
+# off (tools.config.load_limits: trading_enabled false, the kill switch): risk_check refuses every
+# new order from the next ticket and at the re-check, and run_day stops deciding.
+# run_day keeps reconciling and still flattens at the flat-by. Undo: ta-resume.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../.." && pwd)"
+STOP="$ROOT/config/STOP"
+
+touch "$STOP"
+echo "STOP is set ($STOP): no new entries from the next ticket on."
+echo "run_day keeps reconciling and still flattens at the flat-by. Undo: ta-resume"

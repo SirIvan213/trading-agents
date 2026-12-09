@@ -1,0 +1,13 @@
+# trading-agents: the watchdog every 2 minutes, 09:00-16:58 New York, Monday to Friday
+# (#298 PR 7). A template; only Ivan installs and enables it.
+
+[Unit]
+Description=trading-agents watchdog every 2 minutes, 09:00-16:58 New York, Mon-Fri
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 09..16:00/2:00 America/New_York
+AccuracySec=5s
+Unit=ta-watchdog.service
+
+[Install]
+WantedBy=timers.target

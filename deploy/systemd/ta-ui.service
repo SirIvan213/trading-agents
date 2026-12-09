@@ -1,0 +1,20 @@
+# trading-agents: the read-only UI on 127.0.0.1 (#298 PR 7). A template; only Ivan installs and
+# enables it. Read only: GET only, 127.0.0.1 only. From the phone, through an SSH local forward
+# (docs/server_setup.md); the Tailscale option comes after the trip (#298 PR 9).
+
+[Unit]
+Description=trading-agents read-only UI (127.0.0.1)
+
+[Service]
+Type=exec
+WorkingDirectory=%h/trading-agents
+ExecStart=%h/trading-agents/.venv/bin/python -m ui.api
+StandardInput=null
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=10
+# The UI can never starve run_day of memory.
+MemoryMax=300M
+
+[Install]
+WantedBy=default.target

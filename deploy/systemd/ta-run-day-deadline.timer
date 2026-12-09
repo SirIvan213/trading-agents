@@ -1,0 +1,15 @@
+# trading-agents: stop run_day at 16:25 New York, Monday to Friday, if it is still running
+# (#298 PR 7). The Windows task's 7-hour stop, on the wall clock: run_day ends its own day at the
+# close, so this only stops a run_day that hung. A template; only Ivan installs and enables it.
+# Not Persistent: after 16:25 a run_day that just started ends its own day.
+
+[Unit]
+Description=trading-agents stop run_day at 16:25 New York, Mon-Fri
+
+[Timer]
+OnCalendar=Mon..Fri 16:25 America/New_York
+AccuracySec=1s
+Unit=ta-run-day-deadline.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# ta-resume: remove config/STOP (#298 PR 2, PR 7). A running run_day resumes entries at its next
+# cycle; it does not start run_day: if it is stopped, the next timer (09:25 New York) starts it.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../.." && pwd)"
+STOP="$ROOT/config/STOP"
+
+if [ -L "$STOP" ] || [ -f "$STOP" ]; then
+    rm -f -- "$STOP"
+elif [ -d "$STOP" ]; then
+    rmdir -- "$STOP" || { echo "config/STOP is a folder that is not empty: remove it by hand." >&2; exit 1; }
+elif [ ! -e "$STOP" ]; then
+    echo "STOP was not set."
+    exit 0
+fi
+if [ -e "$STOP" ] || [ -L "$STOP" ]; then
+    echo "config/STOP is still there: entries stay off." >&2
+    exit 1
+fi
+echo "STOP removed: a running run_day resumes entries at its next cycle."
+echo "It does not start run_day: if it is stopped, the next timer starts it (09:25 New York)."
+echo "If config/limits.json says \"trading_enabled\": false, entries stay off until you change it."

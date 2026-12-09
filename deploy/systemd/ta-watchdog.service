@@ -1,0 +1,14 @@
+# trading-agents: the run_day watchdog, one check (#295, #298 PR 3, PR 7). A template; only
+# Ivan installs and enables it. Read only: no broker, no billed call, no lock. It decides from
+# the market calendar whether it is inside its window. A check always exits 0.
+
+[Unit]
+Description=trading-agents watchdog (one check)
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/trading-agents
+ExecStart=%h/trading-agents/.venv/bin/python -m pipeline.watchdog
+StandardInput=null
+Environment=PYTHONUNBUFFERED=1
+TimeoutStartSec=90

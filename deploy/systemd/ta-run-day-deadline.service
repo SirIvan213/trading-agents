@@ -1,0 +1,11 @@
+# trading-agents: stop ta-run-day.service (#298 PR 7). Started by ta-run-day-deadline.timer.
+# Conflicts= makes starting this unit stop run_day the way `systemctl --user stop` does: SIGTERM,
+# run_day's Ctrl+C path (exit 6), never an automatic restart. It starts nothing else.
+
+[Unit]
+Description=trading-agents stop run_day (the 16:25 New York deadline)
+Conflicts=ta-run-day.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/true
