@@ -806,7 +806,9 @@ def _stopped(day: Day) -> int:
         reason = "stopped (Ctrl+C or a stop signal)"
         day.note("run_day_end", day=day.started_day.isoformat(), reason=reason, **counts)
         day.notifier.job("summary", summary_job(day.journal, day.started_day, counts, reason))
-    day.beat("stopped")
+    # after a normal end the heartbeat already says "ended": a watchdog must not page for a
+    # day that is over
+    day.beat("ended" if day.ended else "stopped")
     return STOPPED
 
 

@@ -176,15 +176,19 @@ def test_a_stop_before_the_lock_never_touches_the_running_days_heartbeat(tmp_pat
 def test_a_stop_after_the_day_ended_writes_one_day_end(tmp_path, monkeypatch):
     day, clock, dec, out = make_day(tmp_path, monkeypatch, universe=["SA"])
     real = rd.Day.beat
+    interrupted = []
 
     def beat(self, phase=None):
-        if phase == "ended":
+        if phase == "ended" and not interrupted:  # the stop lands on _end's last beat
+            interrupted.append(1)
             raise KeyboardInterrupt
         return real(self, phase)
 
     monkeypatch.setattr(rd.Day, "beat", beat)
     assert rd.run_day(day, limits=LIMITS) == rd.STOPPED
     assert len(entries(day, "run_day_end")) == 1
+    beat_file = json.loads(day.heartbeat_path.read_text(encoding="utf-8"))
+    assert beat_file["phase"] == "ended"  # a day that is over never reads as stopped
 
 
 def test_an_interrupted_last_pass_is_tried_again(tmp_path, monkeypatch):
