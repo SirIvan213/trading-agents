@@ -54,12 +54,14 @@ checks it against hard risk limits, and gets approval before anything reaches a
      his PC, or the systemd timer `ta-run-day.timer` on his server (#298), including
      that service's own restarts under its configured policy (`Restart=on-failure`,
      at most 3 starts in 2 hours, each through the start-of-day check). Ivan starting
-     that same task or unit by hand after a failure (Task Scheduler's **Run**, or
-     `systemctl --user start ta-run-day.service`) counts as his scheduler too: same
-     flags, same caps, same machine's daily budget. Typing `python -m pipeline.run_day
-     --scheduled` himself does not. Exactly one of the two schedulers is enabled on
-     any New York day. Each machine keeps its own daily budget, so the switch between
-     them happens only between trading days, never during one;
+     that same task or unit by hand after a failure, or after a reboot he did not make
+     (for example the provider's maintenance), counts as his scheduler too: Task
+     Scheduler's **Run**, or `systemctl --user start ta-run-day.service`. Every such
+     start goes through the start-of-day broker check, with the same flags, the same
+     caps and the same machine's daily budget. Typing `python -m pipeline.run_day
+     --scheduled` himself does not count. Exactly one of the two schedulers is enabled
+     on any New York day. Each machine keeps its own daily budget, so the switch
+     between them happens only between trading days, never during one;
    - `paper` is `true`;
    - `run_day` enforces all four daily caps in code, and refuses to start if any cap
      is missing or invalid (fail closed):
@@ -85,13 +87,13 @@ checks it against hard risk limits, and gets approval before anything reaches a
    Nothing carries over between days, and the run never raises a cap.
 
    Nothing else is covered by this approval: smoke scripts, ad hoc or manual runs
-   (other than Ivan's by-hand start of the scheduled task or unit after a failure,
-   above), new paid sources and raising a cap still need Ivan's explicit approval
-   each time. A Claude Code session must never start `run_day`, or create, install,
-   enable, change, start, restart or reset its scheduled task or its systemd units,
-   under this approval. Claude Code may write unit templates and scripts under
-   `deploy/` in a reviewed PR; only Ivan installs and enables them. No Claude Code
-   session runs on the server.
+   (other than Ivan's by-hand start of the scheduled task or unit after a failure or
+   a reboot he did not make, above), new paid sources and raising a cap still need
+   Ivan's explicit approval each time. A Claude Code session must never start
+   `run_day`, or create, install, enable, change, start, restart or reset its
+   scheduled task or its systemd units, under this approval. Claude Code may write
+   unit templates and scripts under `deploy/` in a reviewed PR; only Ivan installs
+   and enables them. No Claude Code session runs on the server.
 
    **Alpaca market data (Algo Trader Plus, #271).** Ivan subscribes to Alpaca's Algo
    Trader Plus plan: real-time SIP market data for a flat monthly fee, with no per-call
