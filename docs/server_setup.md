@@ -18,9 +18,10 @@ only what is different on the server.
   restarts or resets them, and no Claude Code session runs on the server.
 - **Rule 6 covers the server.** Billed calls are pre-approved when `ta-run-day.timer` starts
   run_day, when systemd restarts it under its policy, or when you start the unit by hand
-  (`systemctl --user start ta-run-day.service`) after a failure or after a reboot you did not
-  make, such as the provider's maintenance. Every such start goes through the start-of-day
-  broker check. Typing `python -m pipeline.run_day --scheduled` yourself is not covered.
+  (`systemctl --user start ta-run-day.service`) after a failure (a crash or a held day, not a
+  stop you or the deadline asked for) or after a reboot you did not make, such as the
+  provider's maintenance. Every such start goes through the start-of-day broker check. Typing
+  `python -m pipeline.run_day --scheduled` yourself is not covered.
 
 **What runs (all times New York):**
 
@@ -355,8 +356,10 @@ All in `~/bin`, over SSH from the phone. The Alpaca paper dashboard stays the la
 | `ta-flatten-now` | Asks first (`--yes` skips the question). Then `ta-stop`, then stops run_day (a last reconcile pass), then `pipeline.flatten --now`, and says what the result means: 0 flat, 1 not flat (dashboard), 4 run_day still watching, 5 market closed (dashboard). run_day stays stopped for the day; STOP stays set until `ta-resume`. |
 
 After `ta-flatten-now`, nothing starts run_day again that day unless you start it by hand.
-That stop was yours, not a failure or a reboot you did not make, so rule 6's standing
-approval does not cover starting it again that day: it is a manual run.
+That stop was yours, not a failure or a reboot you did not make (even if systemd marks the
+unit failed because the stop took longer than 120 s), so rule 6's standing approval does not
+cover starting it again that day: it is a manual run. The same holds after the 16:25
+deadline stop.
 
 Logs: `journalctl --user -u ta-run-day.service --since today` (the console output), and the
 project journal, `~/trading-agents/journal/decisions.jsonl`. For example, today's starts,
@@ -370,15 +373,17 @@ The UI's Live page shows the same.
   not-flat-before-the-close alert, the closes the flat-by makes, the end-of-day summary).
 - **"server unit failed: ta-run-day.service"** (`ta-alert@`): it crashed (systemd restarts it
   after 60 s, up to 3 starts in 2 hours), it refused to start (exit 2), another run_day was
-  running (4), or the day is held (5). You get this on top of run_day's own alert. Look with
-  `ta-status` and `journalctl --user -u ta-run-day.service --since today`.
+  running (4), or the day is held (5). A stop you or the 16:25 deadline asked for that took
+  longer than 120 s also sends it; that is not a failure. You get this on top of run_day's
+  own alert. Look with `ta-status` and `journalctl --user -u ta-run-day.service --since today`.
 - **The watchdog**: "run_day is not running", a stale heartbeat, run_day stopped, or a stale
   reconciler. It repeats at most every 15 minutes, says when it clears, and says at the close
   if it never cleared.
 - **healthchecks.io** (email): the pings stopped (the server, its network or the watchdog is
   down), or a fail ping came (a unit failed, or the watchdog found a problem).
 
-**After a failure, starting run_day again** is your call:
+**After a failure** (a crash or a held day, not a stop you or the deadline asked for),
+**starting run_day again** is your call:
 
 ```bash
 systemctl --user reset-failed ta-run-day.service   # needed once the start limit was hit
@@ -453,16 +458,17 @@ passed on at least one of the two days:
    restarts run_day itself and the watchdog never sees it down:
 
    ```bash
-   systemctl --user kill --signal=SIGKILL ta-run-day.service   # a crash: OnFailure pages
+   systemctl --user kill --signal=SIGKILL ta-run-day.service   # systemd sees a crash: OnFailure pages
    systemctl --user stop ta-run-day.service                    # cancel the automatic restart
    ```
 
    Within about 4 minutes: the phone has the "server unit failed" page and the watchdog's
    urgent message, and healthchecks.io shows the check down (it emails you; a watchdog run in
    the first 90 seconds may still send one success ping first). Then start it again by hand
-   (`systemctl --user start ta-run-day.service`; the kill is a failure, so rule 6 covers it):
-   it goes through the start-of-day check, the watchdog says it looks healthy again, and the
-   check turns green.
+   (`systemctl --user start ta-run-day.service`). The kill is a stop you asked for, not a
+   crash, so rule 6's standing approval does not cover this start: it is a manual run, which
+   you approve yourself for the rehearsal day. It goes through the start-of-day check, the
+   watchdog says it looks healthy again, and the check turns green.
 
 Also check once, after the close: `ta-flatten-now --yes` ends with exit 5 (market closed:
 nothing was done at the broker), then `ta-resume`, since it set STOP; and
