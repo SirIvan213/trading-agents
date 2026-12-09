@@ -27,7 +27,10 @@ The day (New York time, the NYSE calendar in tools/market_calendar.py):
   5. a decision cycle every cycle_minutes from the day's entry start until its entry_end
      (an early close moves entry_end, tools.market_calendar.day_times): a fresh scan, then at
      most candidates_per_cycle decisions, one at a time, one per symbol per day;
-  6. it stops making decisions when a cap is reached (or the budget cannot be trusted);
+  6. it stops making decisions when a cap is reached (or the budget cannot be trusted), and
+     starts none while the STOP file (config/STOP) exists or a fresh read of the limits says
+     trading_enabled is not true (#298 PR 2): one alert when entries stop, one line when
+     they resume; the reconciler and the flat-by go on;
   7. with a broker (#248): it keeps the reconciler running until the account is flat or the
      market closes; at the flat-by (15:55 ET, 12:55 on an early close) the reconciler
      cancels today's working entries and flattens today's positions (#135). Not flat 3
@@ -100,7 +103,9 @@ from pipeline.filelock import LockTimeout, exclusive_file_lock
 from pipeline.flatten import flat_by_reached, still_open
 from pipeline.market import NY, run_scan
 from pipeline.notify import (
+    DEFAULT,
     NULL_NOTIFIER,
+    Message,
     TradeWatch,
     alert_key,
     alert_message,
@@ -124,7 +129,7 @@ from pipeline.reconcile import Reconciler
 from pipeline.terminal import NO_ANSWER, WatchedTerminal
 from tools.atomic_write import atomic_write_text
 from tools.broker import ACTION_LOCK, BrokerError
-from tools.config import AUTO_PAPER_APPROVAL
+from tools.config import AUTO_PAPER_APPROVAL, stop_file_set
 from tools.feed import SIP_LAPSE_HINT, sip_refusal
 from tools.market_calendar import (
     CalendarError,
@@ -215,6 +220,10 @@ class Day:
     owns_day: bool = False  # this process holds the single-instance lock
     started_day: date | None = None  # the run_day_start entry was journaled for this day
     ended: bool = False  # _end journaled run_day_end
+    # #298 PR 2: a fresh read of the limits before each cycle and decision (the live build
+    # passes load_checked_limits; None: only the STOP file is checked)
+    limits_now: Callable[[], Any] | None = None
+    entries_off: str | None = None  # why new entries are stopped now (None: allowed)
 
     @property
     def feed(self) -> str | None:
@@ -865,7 +874,8 @@ def _run_day(day: Day, limits: Any | None) -> int:
         if why is not None:
             return _refused(day, why)
         day.write("approval_mode auto_paper: tickets are answered yes without a human, on the "
-                  "Alpaca PAPER account only. To stop new entries: trading_enabled false.")
+                  "Alpaca PAPER account only. To stop new entries: create config/STOP (or set "
+                  "trading_enabled false).")
     day.limits = limits
     now = day.clock()
     today = now.astimezone(NY).date()
@@ -1012,6 +1022,11 @@ def _the_day(day: Day, limits: Any, now: datetime, today: date, budget: DailyBud
         stop = _stop_reason(budget)
         if stop:
             return _end(day, today, stop)
+        if not entries_allowed(day):  # STOP or trading_enabled false: no tokens spent
+            day.beat("entries stopped")
+            while cycle <= day.clock():
+                cycle += step
+            continue
         day.beat("cycle scan")
         picked = [c["symbol"] for c in scan_universe(day, limits)["candidates"]
                   if c["symbol"] not in day.skipped
@@ -1025,12 +1040,49 @@ def _the_day(day: Day, limits: Any, now: datetime, today: date, budget: DailyBud
                 if why is not None:
                     day.alert(f"no new decision: {why}")
                     break  # the next cycle tries again; the thread keeps watching
+            if not entries_allowed(day):
+                break
             stop = _stop_reason(budget) or decide_one(day, sym, limits)
             if stop:
                 return _end(day, today, stop)
         while cycle <= day.clock():  # the next cycle after a long decision
             cycle += step
     return _end(day, today, "entry window closed")
+
+
+def entries_stopped(day: Day) -> str | None:
+    """Why no new decision may start now (#298 PR 2), or None. The STOP file
+    (config/STOP), or a fresh read of the limits that says trading_enabled is not true or
+    cannot be read. risk_check refuses those orders anyway (the kill switch); this saves
+    the tokens a decision would spend to reach that refusal."""
+    if stop_file_set():
+        return "the STOP file (config/STOP) is set"
+    if day.limits_now is None:
+        return None
+    try:
+        now = day.limits_now()
+    except Exception:  # noqa: BLE001 - load_checked_limits raises ValueError; fail closed
+        return "the limits config cannot be read"
+    if getattr(now, "trading_enabled", None) is not True:
+        return "trading_enabled is not true in config/limits.json"
+    return None
+
+
+def entries_allowed(day: Day) -> bool:
+    """entries_stopped, with one alert when entries stop and one line (and a normal
+    notification) when they resume, never one per check."""
+    why = entries_stopped(day)
+    if why != day.entries_off:
+        if why is not None:
+            day.alert(f"new entries are stopped: {why}. No new decision until it is cleared; "
+                      "the reconciler keeps watching and flattens at the flat-by")
+        else:
+            day.write("new entries are allowed again: decisions resume")
+            day.notifier.post(Message("run_day: entries resume", "New entries are allowed "
+                                      "again: run_day's decisions resume.", DEFAULT,
+                                      ("arrow_forward",)))
+        day.entries_off = why
+    return why is None
 
 
 def watch_until_flat(day: Day, today: date) -> None:
@@ -1204,7 +1256,8 @@ def _build_live(config: RunDayConfig, *, clock: Callable[[], datetime], send: bo
     return Day(config=config, data=metered_live_data(budget, feed=feed), clients=client,
                journal=Journal(), clock=clock, sleep=time.sleep, terminal=WatchedTerminal(),
                state_dir=STATE_DIR, broker=broker, budget=budget,
-               reconcile_broker=reconcile_broker, notifier=notifier, console=has_console())
+               reconcile_broker=reconcile_broker, notifier=notifier, console=has_console(),
+               limits_now=load_checked_limits)
 
 
 if __name__ == "__main__":

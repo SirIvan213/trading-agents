@@ -229,7 +229,8 @@ the next ticket waits for your `yes` in the console, even in a run that started 
 (A config that cannot be read at that moment approves nothing; its journal entry is a
 `declined` with `"approval_mode": "auto_paper"`, never a human's no.)
 
-**Stop all new entries:** `"trading_enabled": false`, the kill switch, works in both modes,
+**Stop all new entries:** the STOP file (`config\STOP`) or `"trading_enabled": false`, the
+kill switch, works in both modes,
 on the ticket showing now too: it is refused at the re-check after the answer. See "Stop everything" in the checklist below.
 
 ## The paper account is dedicated to this project
@@ -490,11 +491,20 @@ Start the UI and keep **http://127.0.0.1:8765/#/live** open:
 
 **Stop everything (the kill switch)**
 
-1. **Stop new orders:** set `"trading_enabled": false` in `config\limits.json`. risk_check
-   then refuses every order, from the next decision on and at the send. This one edit also
-   stops `auto_paper`: a new decision's order is refused before any answer, and a ticket
-   already showing is answered but refused at the re-check. No order is approved. To keep trading but approve by hand
-   again, set `"approval_mode": "manual"` instead.
+1. **Stop new orders:** create an empty file named `STOP` in the `config` folder
+   (`config\STOP`; on a server, `touch config/STOP`). Or set `"trading_enabled": false` in
+   `config\limits.json`: both work the same way. The STOP file is the safer one from a phone,
+   because it cannot leave `limits.json` half edited, and its contents are never read. The
+   name is exactly `STOP`, in capitals (`stop` does nothing on Linux).
+   - risk_check refuses every order, from the next decision on and at the send.
+   - It also stops `auto_paper`: a new decision's order is refused before any answer, and a
+     ticket already showing is answered but refused at the re-check. No order is approved.
+   - run_day starts no new decision while it is set, and alerts once. A decision already
+     under way finishes (spending its tokens) and is refused at its ticket. The reconciler
+     keeps watching and still flattens at the flat-by, and `pipeline.flatten --now` still
+     closes. It does not cover `pipeline.probe_broker --live`, which never goes through
+     risk_check.
+   - To keep trading but approve by hand again, set `"approval_mode": "manual"` instead.
 2. **Stop run_day:** press Ctrl+C in its window, or End the task in Task Scheduler. Ctrl+C
    lets it make a last reconcile pass and alert if anything is still open, then it alerts that
    it stopped, journals `run_day_end` and exits 6. End task kills it without that last pass.
@@ -502,4 +512,6 @@ Start the UI and keep **http://127.0.0.1:8765/#/live** open:
 3. **Close what is open,** right away: run `python -m pipeline.flatten --now` while the
    market is open, or close it in the Alpaca paper dashboard. Nothing is held overnight on
    purpose, so make sure the account is flat.
-4. Before the next day, set `"trading_enabled": true` again and resolve any open block.
+4. Before the next day, delete `config\STOP` (or set `"trading_enabled": true` again) and
+   resolve any open block. Deleting STOP during the day lets run_day's decisions resume at
+   its next cycle, with a notification.

@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import time
 from decimal import Decimal
 from pathlib import Path
@@ -12,6 +13,11 @@ from tools.symbols import normalize_symbol
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_DIR = ROOT / "config"
+# The emergency stop (#298 PR 2): while a file named STOP exists here, the real limits say
+# trading_enabled false, which risk_check refuses (the kill switch, #32). It can only turn
+# trading off: its contents are never read, and deleting it is the whole undo. Touching a
+# file from a phone over SSH cannot leave limits.json half edited.
+STOP_FILE = CONFIG_DIR / "STOP"
 
 # The only reward multiples the Technical analyst may request from plan_exit (a menu, not a
 # number it supplies). good_setup_multiple must be one of them, so the default target is
@@ -340,10 +346,31 @@ def limits_from_dict(d: dict) -> Limits:
     return limits
 
 
+def stop_file_set() -> bool:
+    """True while STOP_FILE exists (a file, a folder, even a link to nothing: lstat). A path
+    whose status cannot be read (any error other than not found) counts as set: fail
+    closed."""
+    try:
+        os.lstat(STOP_FILE)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def load_limits(path: Path | None = None) -> Limits:
-    """Read config/limits.json, or config/limits.example.json if it doesn't exist."""
+    """Read config/limits.json, or config/limits.example.json if it doesn't exist.
+
+    For the real config (no `path`), the STOP file turns trading_enabled to false (#298 PR 2).
+    An explicit `path` reads that file only and ignores STOP, so every order path must call
+    this (or agents.orchestrator.load_checked_limits) with no path."""
+    real = path is None
     if path is None:
         path = CONFIG_DIR / "limits.json"
         if not path.exists():
             path = CONFIG_DIR / "limits.example.json"
-    return limits_from_dict(json.loads(path.read_text()))
+    limits = limits_from_dict(json.loads(path.read_text()))
+    if real and stop_file_set():
+        limits = replace(limits, trading_enabled=False)  # only ever off
+    return limits
