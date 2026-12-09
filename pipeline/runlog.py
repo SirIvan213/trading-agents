@@ -29,6 +29,10 @@ Why it never delays or changes a decision:
     put_nowait. It never blocks and never raises: a full queue drops the text (the log
     notes how much), a broken log is ignored;
   - one daemon thread scrubs and writes. A slow or failing disk only slows that thread;
+  - the one exception is faulthandler: at a fatal error it writes every thread's stack from
+    the failing thread, directly to the file. On Windows it also does so for a handled
+    native exception with the error bit set (an access violation a library catches, say).
+    Nothing in run_day is known to raise one; it would cost one write of a few lines;
   - a log that cannot be opened turns the log off with one line on stderr. run_day runs as
     before.
 """
@@ -215,17 +219,18 @@ def _module_name(filename: str) -> str:
     """A frame's file as a dotted module name (pipeline.run_day, urllib.request), so a
     traceback stays readable after scrub() removes paths."""
     path = Path(filename)
-    try:
-        parts = list(path.resolve().relative_to(ROOT).parts)
-    except (ValueError, OSError):
-        parts = list(path.parts)
-        lowered = [p.lower() for p in parts]
-        for marker in ("site-packages", "lib"):
-            if marker in lowered:
-                parts = parts[len(lowered) - 1 - lowered[::-1].index(marker) + 1:]
-                break
-        else:
-            parts = parts[-1:]
+    parts = list(path.parts)
+    lowered = [p.lower() for p in parts]
+    if "site-packages" in lowered:  # a library, also one in the repo's .venv
+        parts = parts[len(lowered) - lowered[::-1].index("site-packages"):]
+    else:
+        try:
+            parts = list(path.resolve().relative_to(ROOT).parts)
+        except (ValueError, OSError):
+            if "lib" in lowered:  # the standard library
+                parts = parts[len(lowered) - lowered[::-1].index("lib"):]
+            else:
+                parts = parts[-1:]
     if parts and parts[-1].endswith(".py"):
         parts[-1] = parts[-1][:-3]
     return ".".join(p for p in parts if p) or "?"
@@ -281,7 +286,16 @@ def start(argv: list[str] | None = None, *, log_dir: Path = LOG_DIR,
         except Exception:  # noqa: BLE001
             pass
         return None
-    log = DayLog(file)
+    try:
+        log = DayLog(file)  # starts the writer thread
+    except Exception as exc:  # noqa: BLE001 - no log never stops run_day
+        try:
+            file.close()
+            print(f"run_day log off: its writer cannot start ({type(exc).__name__})",
+                  file=sys.stderr, flush=True)
+        except Exception:  # noqa: BLE001
+            pass
+        return None
     session = Session(log, sys.stdout, sys.stderr, threading.excepthook)
     session.path = path
     log.line(f"=== run_day started: pid {os.getpid()}, arguments {' '.join(argv or []) or '-'}")
@@ -301,9 +315,14 @@ def start(argv: list[str] | None = None, *, log_dir: Path = LOG_DIR,
                      + format_exception(args.exc_value or args.exc_type()))
         except Exception:  # noqa: BLE001
             pass
+        console = session.stderr
+        if console is None:  # no console: the log has it
+            return
         try:  # the console still gets Python's own report (not copied: logged above)
+            name = args.thread.name if args.thread is not None else "?"
+            print(f"Exception in thread {name}:", file=console, flush=True)
             traceback.print_exception(args.exc_type, args.exc_value, args.exc_traceback,
-                                      file=session.stderr)
+                                      file=console)
         except Exception:  # noqa: BLE001
             pass
 
@@ -323,11 +342,15 @@ def crashed(session: Session | None, exc: BaseException, *,
     phone notification (MANUAL ACTION NEEDED). Never raises."""
     what = type(exc).__name__
     try:
+        what = f"{what}: {exc}" if str(exc) else what
+    except Exception:  # noqa: BLE001 - an exception whose text cannot be made
+        pass
+    try:
         if session is not None:
             session.log.line("=== unhandled exception: run_day exits\n" + format_exception(exc))
     except Exception:  # noqa: BLE001
         pass
-    text = CRASH_TEXT.format(what=f"{what}: {exc}" if str(exc) else what)
+    text = CRASH_TEXT.format(what=what)
     try:
         (notify or _notify_crash)(text)
     except Exception:  # noqa: BLE001 - the exit goes on

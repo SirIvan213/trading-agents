@@ -128,6 +128,10 @@ as "approved, not sent".
   $t.Settings.StopIfGoingOnBatteries = $false
   Set-ScheduledTask -InputObject $t
   ```
+
+  If `Set-ScheduledTask` is refused, run PowerShell as administrator. A task set to run whether
+  you are logged on or not also needs `-User` and `-Password`; the task here runs only when you
+  are logged on.
 - Check **Wake the computer to run this task**.
 
 **Settings**
@@ -154,7 +158,8 @@ as "approved, not sent".
 - **Log file.** Everything the console shows is also written to
   `journal\logs\run_day-YYYY-MM-DD.log` (the New York date run_day started), each line
   stamped with its New York time and scrubbed like the phone notifications (no keys, URLs,
-  paths, account or order ids). Logs older than 14 days are deleted when run_day starts. A
+  paths, account or order ids). The last 14 days of logs, today's included, are kept:
+  older ones are deleted when run_day starts. A
   native crash leaves Python's faulthandler traceback there (those lines show file paths). An
   unhandled exception is logged in full and sends an urgent phone notification before
   run_day exits. Each run starts with `=== run_day started` and ends with `=== run_day exits

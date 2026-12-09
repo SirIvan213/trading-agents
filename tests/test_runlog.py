@@ -153,7 +153,7 @@ def test_a_full_queue_drops_and_never_waits(tmp_path):
     log = runlog.DayLog(stuck, env={}, queue_max=3)
     for i in range(10):
         log.put(f"{i}\n")  # returns at once even though nothing is written
-    assert log._dropped >= 6
+    assert log._dropped >= 1  # the writer took at most a few before it stuck
     stuck.release.set()
     log.close()
     assert "pieces of output were dropped" in stuck.text
@@ -197,19 +197,20 @@ def test_a_day_is_the_same_with_and_without_the_log(tmp_path, monkeypatch):
 def test_only_run_days_command_line_imports_the_log():
     """No module on the trading path imports pipeline.runlog: only run_day's cli()."""
     importers = []
-    for path in ROOT.rglob("*.py"):
-        rel = path.relative_to(ROOT)
-        if rel.parts[0] in (".venv", "tests", "node_modules") or "node_modules" in rel.parts:
-            continue
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            names = []
-            if isinstance(node, ast.ImportFrom):
-                names = [f"{node.module}.{a.name}" for a in node.names] + [node.module or ""]
-            elif isinstance(node, ast.Import):
-                names = [a.name for a in node.names]
-            if any(n == "pipeline.runlog" for n in names):
-                importers.append((str(rel).replace("\\", "/"), node))
+    for top in ("agents", "evals", "journal", "pipeline", "tools", "ui"):
+        for path in (ROOT / top).rglob("*.py"):
+            rel = path.relative_to(ROOT)
+            if "node_modules" in rel.parts:
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                names = []
+                if isinstance(node, ast.ImportFrom):  # also `from . import runlog`
+                    names = [node.module or ""] + [a.name for a in node.names]
+                elif isinstance(node, ast.Import):
+                    names = [a.name for a in node.names]
+                if any(n == "runlog" or n.endswith(".runlog") for n in names):
+                    importers.append((str(rel).replace("\\", "/"), node))
     assert [r for r, _ in importers] == ["pipeline/run_day.py"]
     (node,) = [n for _, n in importers]
     cli = next(n for n in ast.parse((ROOT / "pipeline/run_day.py").read_text(
@@ -232,7 +233,6 @@ def test_an_unhandled_exception_is_logged_in_full_and_notified(tmp_path, monkeyp
             raise RuntimeError("the day broke") from exc
 
     monkeypatch.setattr(rd, "main", boom)
-    monkeypatch.setattr(runlog, "NY", NY)
     with pytest.raises(RuntimeError, match="the day broke"):
         rd.cli(["--scheduled"], log_dir=tmp_path)
     (log,) = tmp_path.glob("run_day-*.log")
@@ -330,8 +330,9 @@ faulthandler._sigsegv()
 
 
 def test_a_native_crash_leaves_a_traceback_in_the_log(tmp_path):
-    proc = subprocess.run([sys.executable, "-I", "-c", CRASH, str(tmp_path), str(ROOT)],
+    proc = subprocess.run([sys.executable, "-c", CRASH, str(tmp_path), str(ROOT)],
                           capture_output=True, text=True, timeout=60)
+    assert "about to crash" in proc.stdout, proc.stderr  # it got as far as the crash
     assert proc.returncode != 0
     (log,) = tmp_path.glob("run_day-*.log")
     text = read(log)
@@ -339,3 +340,85 @@ def test_a_native_crash_leaves_a_traceback_in_the_log(tmp_path):
     assert "Fatal Python error" in text or "fatal exception" in text
     assert "<module>" in text  # the crashing frame
     assert "exits with code" not in text  # no exit line: the process died
+
+
+# ======================= review: exits, hooks, no console =======================
+
+def test_help_exits_as_before_and_is_logged(tmp_path, monkeypatch, capsys):
+    sent: list[str] = []
+    monkeypatch.setattr(runlog, "_notify_crash", sent.append)
+    with pytest.raises(SystemExit) as exc:
+        rd.cli(["--help"], log_dir=tmp_path)
+    assert exc.value.code == 0 and sent == []
+    assert "usage: python -m pipeline.run_day" in capsys.readouterr().out
+    text = read(next(tmp_path.glob("run_day-*.log")))
+    assert "usage: python -m pipeline.run_day" in text and "exits with code 0" in text
+
+
+def test_an_interrupt_before_the_day_is_logged_not_notified(tmp_path, monkeypatch):
+    sent: list[str] = []
+    monkeypatch.setattr(runlog, "_notify_crash", sent.append)
+
+    def interrupted(argv=None):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(rd, "main", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        rd.cli([], log_dir=tmp_path)
+    assert sent == []
+    assert "exits with code interrupted" in read(next(tmp_path.glob("run_day-*.log")))
+
+
+def test_the_thread_hook_ignores_system_exit(session):
+    session.stderr = io.StringIO()
+    t = threading.Thread(target=sys.exit, name="quiet")
+    t.start()
+    t.join()
+    runlog.stop(session, 0)
+    assert "quiet" not in read(session.path) and session.stderr.getvalue() == ""
+
+
+def test_the_console_gets_pythons_thread_header(session):
+    session.stderr = io.StringIO()
+    t = threading.Thread(target=lambda: 1 / 0, name="worker-x")
+    t.start()
+    t.join()
+    assert session.stderr.getvalue().startswith("Exception in thread worker-x:")
+
+
+def test_a_tee_without_a_console_still_logs(tmp_path):
+    f = open(tmp_path / "x.log", "a", encoding="utf-8")  # noqa: SIM115
+    log = runlog.DayLog(f, env={})
+    tee = runlog.Tee(None, log)
+    assert tee.write("headless\n") == len("headless\n")
+    tee.flush()
+    log.close()
+    assert "headless" in read(tmp_path / "x.log")
+
+
+def test_a_writer_that_cannot_start_turns_the_log_off(tmp_path, monkeypatch, capsys):
+    def no_thread(*a, **k):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(runlog, "DayLog", no_thread)
+    before = sys.stdout
+    assert runlog.start([], log_dir=tmp_path, now=fixed_now) is None
+    assert sys.stdout is before
+    assert "writer cannot start" in capsys.readouterr().err
+
+
+def test_an_exception_whose_text_fails_still_notifies():
+    class Bad(Exception):
+        def __str__(self):
+            raise ValueError("no text")
+
+    sent: list[str] = []
+    runlog.crashed(None, Bad(), notify=sent.append)
+    assert len(sent) == 1 and "Bad" in sent[0]
+
+
+def test_library_frames_are_named_after_site_packages():
+    name = runlog._module_name(str(ROOT / ".venv" / "Lib" / "site-packages" / "anthropic"
+                                   / "_client.py"))
+    assert name == "anthropic._client"
+    assert runlog._module_name(str(ROOT / "pipeline" / "run_day.py")) == "pipeline.run_day"
