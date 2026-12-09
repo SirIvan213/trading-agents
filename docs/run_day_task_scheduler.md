@@ -412,10 +412,14 @@ Neither command uses a billed API. The Alpaca paper API is free.
 - `--now` only closes what an order sent today explains. A position or order that no order
   sent today explains counts as an earlier day's, so `--now` blocks it, alerts and leaves it
   alone. So does an open order it cannot read. Close those in the dashboard yourself.
-- **Caution:** `--now` still matches by symbol: any symbol with an order sent today counts as
-  today's, whatever became of that order. If such a symbol also holds an earlier day's
-  position or order, `--now` would close or cancel it too. Close that symbol in the dashboard
-  instead. run_day's held alert says so when it finds such a symbol.
+- `--now` matches **by order, never by symbol**, as run_day's start-of-day check does (#265).
+  An open order is today's only if it is an order sent today, one of its bracket legs, or a
+  close this `--now` run placed itself. A position is today's only if it is long and no larger
+  than what today's filled entries still hold. A symbol that holds anything else, even beside
+  a trade of today's, is blocked and alerted, and `--now` closes and cancels nothing in it,
+  today's shares included: close that symbol in the dashboard. A close still working from
+  another run (run_day's flat-by, say) cannot be told apart from a stray order, so it holds
+  its symbol too. run_day's held alert names such symbols.
 - `--now` refuses while run_day is running and watching (exit 4), because run_day flattens
   at the flat-by itself. To get out earlier, stop run_day first. If run_day is hung (no
   reconcile pass in the last 2 minutes), `--now` acts anyway.

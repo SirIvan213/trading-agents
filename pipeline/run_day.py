@@ -89,7 +89,7 @@ from typing import Any
 
 from agents.orchestrator import load_checked_limits
 from journal.log import Journal, JournalError
-from journal.orders import APPROVED, CLOSED, SEND_UNKNOWN, SUBMITTING, OrderState
+from journal.orders import APPROVED, SEND_UNKNOWN, SUBMITTING, OrderState
 from pipeline.budget import (
     STATE_DIR,
     AlreadyDecided,
@@ -127,7 +127,7 @@ from pipeline.order_flow import (
 )
 from pipeline.reconcile import POLL_S as RECONCILE_POLL_S
 from pipeline.reconcile import STALE_S as RECONCILE_STALE_S
-from pipeline.reconcile import Reconciler
+from pipeline.reconcile import Reconciler, held_by_today
 from pipeline.terminal import NO_ANSWER, WatchedTerminal
 from tools.atomic_write import atomic_write_text
 from tools.broker import ACTION_LOCK, BrokerError
@@ -602,33 +602,6 @@ def block_held(day: Day, held: list[str]) -> None:
               + EARLIER_DAY, symbol=sym, client_order_id=cid)
 
 
-def held_by_today(sent_today: dict[str, OrderState], before: dict[str, dict | None],
-                  after: dict[str, dict | None]) -> tuple[dict[str, Decimal], set[str]]:
-    """#257: the shares the orders sent today still hold, per symbol, by the broker's record
-    of each order (its lookup with legs) around the positions read: the entry's filled
-    quantity from the lookup BEFORE it (a lower bound) less what its legs sold by the lookup
-    AFTER it (an upper bound). A fill landing between the reads, entry or exit, can then only
-    make a position look larger than explained (a hold), never hide a leftover.
-    It trusts the journal in the conservative direction only: a trade the journal has closed
-    holds none, even if the broker still shows its fill. An order the broker does not know in
-    either lookup (or shows in another symbol) holds none either. Also the ids of those
-    orders' bracket legs, from both lookups. Pure: no broker call."""
-    held: dict[str, Decimal] = {}
-    legs: set[str] = set()
-    for cid, o in sent_today.items():
-        first, last = before.get(cid), after.get(cid)
-        known = [f for f in (first, last) if f is not None and f["symbol"] == o.symbol]
-        for f in known:
-            legs.update(g["id"] for g in f["legs"])
-        if len(known) < 2 or o.status == CLOSED:
-            continue
-        sold = sum((Decimal(g["filled_qty"]) for g in last["legs"]), Decimal(0))
-        left = Decimal(first["filled_qty"]) - sold
-        if left > 0:
-            held[o.symbol] = held.get(o.symbol, Decimal(0)) + left
-    return held, legs
-
-
 def broker_start_check(day: Day, today: date
                        ) -> tuple[list[str], list[str], list[str]] | None:
     """#209, #257: before the reconciler starts, what AT THE BROKER no order sent today
@@ -645,8 +618,8 @@ def broker_start_check(day: Day, today: date
     nothing records, so one still working at a restart holds the day as well (fail closed).
 
     Returns (those, what of today's is at the broker: positions and working entries, the
-    symbols with an order sent today that also hold something unexplained: --now would treat
-    all of such a symbol as today's), ([], ...) when clean; None when the broker cannot be
+    symbols with an order sent today that also hold something unexplained: --now leaves all
+    of such a symbol alone, #265), ([], ...) when clean; None when the broker cannot be
     checked, or replies with something this check cannot read (the caller holds the day:
     fail closed). Reads only: nothing is closed or cancelled (decision 8). The account flags
     are the paper-account check's. Today's orders are looked up before AND after the
@@ -713,8 +686,8 @@ def _start_findings(day: Day, sent_today: dict[str, OrderState],
         block(day, "unreadable_order",
               f"unreadable:{u.get('id') or u.get('symbol') or u.get('why')}",
               f"{what} at the start of the day: " + EARLIER_DAY, symbol=u.get("symbol"))
-    # pipeline.flatten --now (today_only) counts every symbol with an order sent today as
-    # today's, whatever became of that order: such a symbol must not be advised for it
+    # pipeline.flatten --now (today_only) matches by order too (#265): it blocks such a
+    # symbol and closes nothing in it, today's shares included, so the alert says so
     any_today = {o.symbol for o in sent_today.values()}
     return found, todays, sorted(s for s in any_today & unexplained if s is not None)
 
@@ -724,8 +697,8 @@ def _held_unwatched(day: Day, todays: list[str] | None = None,
     """A held day starts no reconciler, so nothing watches or flattens today's positions (a
     restart): say so (#135 review). None: the broker could not be read, so say it may hold
     some. `mixed`: symbols with an order sent today that also hold something no order sent
-    today explains; pipeline.flatten --now matches by symbol and would close or cancel that
-    too, so it is not advised then (#257)."""
+    today explains; pipeline.flatten --now matches by order (#265) and leaves such a symbol
+    alone, today's shares in it too, so those are for the dashboard (#257)."""
     if todays == []:
         return
     if todays is None:  # the broker could not be read: only if an order was sent today
@@ -739,9 +712,10 @@ def _held_unwatched(day: Day, todays: list[str] | None = None,
     what = ("; ".join(todays) if todays else
             "any position of today's (the broker could not be read)")
     if mixed:
-        how = ("close today's shares in the Alpaca paper dashboard. Do NOT run "
-               "python -m pipeline.flatten --now: it matches by symbol, so it would also close "
-               "or cancel what an earlier day left in " + ", ".join(mixed))
+        how = ("close today's shares in the Alpaca paper dashboard. python -m "
+               "pipeline.flatten --now leaves alone every symbol that also holds what an "
+               "earlier day left (it blocks it and closes nothing there): "
+               + ", ".join(mixed))
     else:
         how = "check the Alpaca paper dashboard, or run python -m pipeline.flatten --now"
     day.alert(f"held: run_day will not watch or flatten {what}. MANUAL ACTION NEEDED: {how}")
