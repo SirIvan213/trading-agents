@@ -21,6 +21,7 @@ trader/
 journal/*.jsonl
 journal/*.lock
 journal/cache/
+journal/logs/
 journal/state/
 journal/records/
 
