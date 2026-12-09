@@ -10,6 +10,7 @@ __pycache__/
 config/*.json
 !config/*.example.json
 config/*.bak
+config/STOP
 
 # runtime data
 journal/*.db

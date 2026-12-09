@@ -7,6 +7,7 @@ trading_enabled). Two layers, imported by tests/conftest.py and ui/tests/conftes
   - redirect: every default config path points at a temporary folder holding ONLY copies of the
     two example files, so load_limits() reads the example limits and load_run_day_config()
     finds no run_day.json, as in CI. A test that needs another config writes its own;
+  - the emergency STOP file (config/STOP, #298 PR 2) is a fresh temporary path per test;
   - tripwire: opening one of the two real files raises, and the test fails at teardown even
     when the code under test swallowed the error. It covers opens through Python (not another
     process, and not a raw Win32 CreateFileW such as ui/api/readers/shared_open.py, whose
@@ -65,11 +66,14 @@ sys.addaudithook(_tripwire)  # at import, so module-level reads during collectio
 
 
 @pytest.fixture(autouse=True)
-def _example_configs_only(monkeypatch):
+def _example_configs_only(monkeypatch, tmp_path_factory):
     # not yet imported modules take the patched value from tools.config / pipeline.budget
     for module, name, value in _REDIRECTS:
         if module in sys.modules:
             monkeypatch.setattr(sys.modules[module], name, value)
+    # #298 PR 2: the emergency STOP file, a fresh path per test (a test that wants it set
+    # creates tools.config.STOP_FILE), so a config/STOP in the working copy never counts
+    monkeypatch.setattr(tools.config, "STOP_FILE", tmp_path_factory.mktemp("stop") / "STOP")
     yield
     if violations:
         seen = sorted(set(violations))
