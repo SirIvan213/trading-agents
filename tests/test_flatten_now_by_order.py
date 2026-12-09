@@ -338,3 +338,19 @@ def test_run_days_reconciler_makes_no_today_only_lookups(acct, monkeypatch):
                       sleep=lambda s: None, monotonic=itertools.count().__next__)
     r.pass_once()
     assert len(looked) == 1 and r.unjudged == set()
+
+
+def test_a_failed_read_never_blocks_a_partial_fill_flatten_in_progress(tmp_path, monkeypatch):
+    """Re-review suggestion 1: a partial fill whose legs were cancelled with the remainder is
+    being flattened (the close is working). A pass whose open-orders read fails leaves it
+    for the next pass: no "flatten not confirmed" block from a passing read error."""
+    from tests.test_reconcile_partial_flatten import kinds, partial_with_cancelled_legs
+    sim, j, clock, r, alerts, cid = partial_with_cancelled_legs(tmp_path)
+    r.today_only = True
+    sim.close_fills = False
+    r.pass_once()  # the remainder cancelled with its legs, the close placed: working
+    assert kinds(j) == [] and r.own_closes
+    fail_first(r.broker, monkeypatch, "list_open_orders_checked")
+    clock.step(15)
+    assert r.pass_once()["complete"] is False
+    assert kinds(j) == []

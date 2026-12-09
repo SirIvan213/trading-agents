@@ -119,6 +119,7 @@ from tools.realized import RealizedError, realized_pnl
 RUN_DAY_READY = True
 FINAL = FINAL_STATUSES
 DONE_THIS_PASS = "done this pass"  # _flatten: the symbol was already flattened this pass
+UNJUDGED = "unjudged"  # _flatten, today_only: a broker read failed this pass (#265)
 
 NY = ZoneInfo("America/New_York")
 POLL_S = 15
@@ -813,7 +814,7 @@ class Reconciler:
                     self.report["read_errors"].append(f"re-read {cid}: {exc}")
                     return
                 self._close(o, again, now)
-            elif result.state not in (CLOSING, DONE_THIS_PASS):
+            elif result.state not in (CLOSING, DONE_THIS_PASS, UNJUDGED):  # next pass
                 self._unconfirmed(cid, sym, why, f"the flatten did not complete "
                                   f"({result.state}: {result.detail})")
             return
@@ -850,7 +851,7 @@ class Reconciler:
         if sym in self.unjudged:  # today_only, a failed read (#265): never blind
             self._would(f"not flatten {sym} this pass ({why}): a broker read failed, so it "
                         "cannot be judged")
-            return FlattenResult("held", "a broker read failed this pass: not acted on")
+            return FlattenResult(UNJUDGED, "a broker read failed this pass: not acted on")
         if sym in self.earlier_day:
             # decision 8 and the PR 5 morning rule: nothing an earlier day's order may hold
             # is closed or cancelled automatically, whatever the path (#155 review)
