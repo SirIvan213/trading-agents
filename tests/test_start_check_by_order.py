@@ -15,7 +15,7 @@ import pytest
 
 import pipeline.run_day as rd
 from journal.orders import CLOSED, FILLED, SUBMITTED, OrderState
-from tests.test_reconcile import blocks, keys, sent  # noqa: F401  (keys: autouse)
+from tests.test_reconcile import blocks, keys, sent, stray  # noqa: F401  (keys: autouse)
 from tests.test_run_day import LIMITS, entries
 from tests.test_run_day_flatten import TUESDAY, alerts, paper_day
 
@@ -250,6 +250,7 @@ def test_an_entry_fill_between_the_reads_no_longer_holds(tmp_path, monkeypatch):
     assert blocks(day.journal) == [] and sim.writes == []
     (note,) = entries(day, "run_day_start_reread")
     assert note["first_read"][0].startswith("a long position in SPY (1 shares)")
+    assert note["second_read"] == []
 
 
 def test_a_short_position_in_a_symbol_traded_today_holds(tmp_path, monkeypatch):
@@ -418,6 +419,8 @@ def test_a_fill_between_the_reads_beside_a_leftover_still_holds(tmp_path, monkey
                      "them"]
     (b,) = blocks(day.journal)
     assert b["key"] == "start-of-day:SPY" and "(6 shares)" in b["reason"]
+    (note,) = entries(day, "run_day_start_reread")  # the 5 SPY first, then 1 of 6 explained
+    assert note["second_read"] == found
 
 
 def test_fills_between_the_reads_of_both_passes_still_hold(tmp_path, monkeypatch):
@@ -426,25 +429,97 @@ def test_fills_between_the_reads_of_both_passes_still_hold(tmp_path, monkeypatch
     sim, faulty, day, clock, dec, out = paper_day(tmp_path, monkeypatch, start=RESTART)
     cid = sent(day.journal, qty=10, at=SENT_AT)
     sim.add_entry(cid, qty=10)
-    counted(day, monkeypatch, "list_positions", before=lambda k: sim.fill(cid, qty=k))
+    n = counted(day, monkeypatch, "list_positions", before=lambda k: sim.fill(cid, qty=k))
     found, todays, mixed = check(day)
+    assert n["calls"] == 2
     assert found == ["a long position in SPY (2 shares): orders sent today explain only 1 of "
                      "them"]
     assert [b["key"] for b in blocks(day.journal)] == ["start-of-day:SPY"]
 
 
-def test_an_open_order_gone_by_the_re_read_is_not_blocked(tmp_path, monkeypatch):
-    """Only what the second read still finds is blocked: an order that was open at the first
-    read and is gone at the second holds nothing."""
+def test_an_open_order_is_blocked_from_the_first_read_without_a_re_read(tmp_path,
+                                                                         monkeypatch):
+    """Review: an unexplained open order is evidence no fill between the reads can cause. It
+    is blocked from the first read, even if it is gone a moment later; nothing is re-read."""
     sim, faulty, day, clock, dec, out = paper_day(tmp_path, monkeypatch, start=RESTART)
     today_trade(sim, day)
     old = sim.add_entry("yesterdays-spy", symbol="SPY")
-    counted(day, monkeypatch, "list_open_orders_checked",
-            before=lambda k: k == 2 and old.update(status="canceled"))
+    n = counted(day, monkeypatch, "list_open_orders_checked",
+                before=lambda k: k == 2 and old.update(status="canceled"))
     found, todays, mixed = check(day)
-    assert found == [] and blocks(day.journal) == []
-    assert entries(day, "run_day_start_reread")[0]["first_read"] == [
-        f"an open limit buy order in SPY ({old['id']})"]
+    assert found == [f"an open limit buy order in SPY ({old['id']})"] and n["calls"] == 1
+    assert [b["key"] for b in blocks(day.journal)] == [f"start-of-day-order:{old['id']}"]
+
+
+@pytest.mark.parametrize("leave", ["other-symbol", "short", "unreadable"])
+def test_findings_a_fill_cannot_cause_are_never_re_read(tmp_path, monkeypatch, leave):
+    sim, faulty, day, clock, dec, out = paper_day(tmp_path, monkeypatch, start=RESTART)
+    today_trade(sim, day)
+    if leave == "other-symbol":
+        sim.positions["MSFT"] = 5
+    elif leave == "short":
+        monkeypatch.setattr(day.broker, "list_positions", lambda: [
+            {"symbol": "SPY", "side": "short", "qty": "-1", "avg_entry_price": "718.32"}])
+    else:
+        sim.extra_open.append(stray(symbol="MSFT"))
+    n = counted(day, monkeypatch, "list_open_orders_checked")
+    found, todays, mixed = check(day)
+    assert found and n["calls"] == 1 and blocks(day.journal)
+    assert entries(day, "run_day_start_reread") == []
+
+
+def test_a_second_judgement_that_raises_holds_and_keeps_the_first_blocks(tmp_path,
+                                                                         monkeypatch):
+    sim, faulty, day, clock, dec, out = paper_day(tmp_path, monkeypatch, start=RESTART)
+    today_trade(sim, day)
+    _leftover_shares(sim)
+    real = day.broker.list_positions
+    k = {"n": 0}
+
+    def odd_second():
+        k["n"] += 1
+        return real() if k["n"] == 1 else [{"symbol": "SPY", "side": "long", "qty": "lots"}]
+
+    monkeypatch.setattr(day.broker, "list_positions", odd_second)
+    assert check(day) is None
+    assert [b["key"] for b in blocks(day.journal)] == ["start-of-day:SPY"]
+    assert any("start-of-day broker check failed (InvalidOperation" in m for m in alerts(day))
+
+
+def test_an_unexpected_error_in_the_second_read_keeps_the_first_blocks(tmp_path, monkeypatch):
+    """An exception the check does not expect still propagates (run_day's catch-all ends the
+    day), but never before the first read's blocks are written."""
+    sim, faulty, day, clock, dec, out = paper_day(tmp_path, monkeypatch, start=RESTART)
+    today_trade(sim, day)
+    _leftover_shares(sim)
+
+    def odd(k):
+        if k == 2:
+            raise AttributeError("a reply this code never expected")
+
+    counted(day, monkeypatch, "list_positions", before=odd)
+    with pytest.raises(AttributeError):
+        check(day)
+    assert [b["key"] for b in blocks(day.journal)] == ["start-of-day:SPY"]
+
+
+def test_a_partly_cleared_re_read_is_journaled_with_both_reads(tmp_path, monkeypatch):
+    """Two positions of today's symbols: one entry fills between the first read's lookups,
+    the other holds an earlier day's share too. The second read clears only the first."""
+    sim, faulty, day, clock, dec, out = paper_day(tmp_path, monkeypatch, start=RESTART)
+    late = sent(day.journal, at=SENT_AT)
+    sim.add_entry(late)  # SPY: fills between the reads
+    qqq = sent(day.journal, symbol="QQQ", at=SENT_AT)
+    sim.add_entry(qqq, symbol="QQQ")
+    sim.fill(qqq)
+    sim.positions["QQQ"] += 1  # an earlier day's QQQ share
+    counted(day, monkeypatch, "list_positions", before=lambda k: k == 1 and sim.fill(late))
+    found, todays, mixed = check(day)
+    assert found == ["a long position in QQQ (2 shares): orders sent today explain only 1 of "
+                     "them"]
+    (note,) = entries(day, "run_day_start_reread")
+    assert len(note["first_read"]) == 2 and note["second_read"] == found
+    assert [b["key"] for b in blocks(day.journal)] == ["start-of-day:QQQ"]
 
 
 def test_a_failed_re_read_holds_and_blocks_what_the_first_read_found(tmp_path, monkeypatch):

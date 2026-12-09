@@ -621,14 +621,19 @@ def broker_start_check(day: Day, today: date
     the flat-by, or for an orphan or an unprotected position) has an Alpaca-made id that
     nothing records, so one still working at a restart holds the day as well (fail closed).
 
-    #266: when the first read finds anything unexplained, everything is read once more,
-    inside the same ACTION_LOCK, and only what that second read still finds is blocked. Each
-    read alone can only over-count what is unexplained, never hide a leftover (held_by_today
-    takes today's fills from before the positions read and their sales from after it), so an
-    earlier day's leftover is found by both reads and always holds the day. A fill of today's
-    landing between the first read's lookups (a restart while an entry is working) is seen by
-    the second read's first lookup, and no longer holds the day. A failed second read holds
-    the day and blocks what the first read found (fail closed).
+    #266: when everything the first read finds unexplained is a long position in a symbol
+    with an order sent today (the only finding a fill of today's between its lookups and the
+    positions read can cause: a restart while an entry is working), everything is read once
+    more, inside the same ACTION_LOCK, and only what that second read finds is blocked. Any
+    other finding (an open order, an unreadable one, a short, a position in a symbol not
+    traded today) is evidence a fill cannot explain: it is blocked from the first read, with
+    no re-read. Each read alone can only over-count what is unexplained (held_by_today takes
+    today's fills from before the positions read and their sales from after it), so an
+    earlier day's leftover still there is found by the second read too and holds the day.
+    This rests on #257's assumption that the positions endpoint already reflects a fill an
+    earlier order lookup showed. A second read that fails in any way holds the day and
+    blocks what the first read found (fail closed). A re-read that changed the findings is
+    journaled (run_day_start_reread, both reads).
 
     Returns (those, what of today's is at the broker: positions and working entries, the
     symbols with an order sent today that also hold something unexplained: --now leaves all
@@ -638,7 +643,6 @@ def broker_start_check(day: Day, today: date
     are the paper-account check's. Today's orders are looked up before AND after the
     positions read (held_by_today)."""
     broker = day.reconcile_broker or day.broker
-    first: StartFindings | None = None
     try:
         orders = day.journal.orders()
         sent_today = {cid: o for cid, o in orders.items()
@@ -647,21 +651,23 @@ def broker_start_check(day: Day, today: date
             broker.verify_paper_account()  # active, not blocked or suspended, no shorting
             first = _start_findings(sent_today, *_start_read(broker, sent_today))
             judged = first
-            if first.found:  # #266: once more before blocking anything
-                judged = _start_findings(sent_today, *_start_read(broker, sent_today))
+            if first.found and first.reread_may_clear:  # #266: once more before blocking
+                try:
+                    judged = _start_findings(sent_today, *_start_read(broker, sent_today))
+                except Exception:  # noqa: BLE001 - the first read's blocks are never lost
+                    for kind, key, reason, fields in first.blocks:
+                        block(day, kind, key, reason, **fields)
+                    raise
     except (BrokerError, JournalError, KeyError, TypeError, ValueError,
             ArithmeticError) as exc:
-        if first is not None:  # the second read failed: block what the first one found
-            for kind, key, reason, fields in first.blocks:
-                block(day, kind, key, reason, **fields)
         day.alert(f"the start-of-day broker check failed ({type(exc).__name__}: {exc}): no "
                   "decisions today (fail closed)")
         return None
-    if first.found and not judged.found:
-        day.write("the start-of-day broker check read the broker again: what its first read "
-                  "could not explain is explained now (a fill between its reads): "
-                  + "; ".join(first.found))
-        day.note("run_day_start_reread", first_read=first.found)
+    if judged.found != first.found:  # the re-read changed the findings: on the record
+        day.write("the start-of-day broker check read the broker again: first read "
+                  + ("; ".join(first.found) or "-") + "; second read "
+                  + ("; ".join(judged.found) or "nothing unexplained"))
+        day.note("run_day_start_reread", first_read=first.found, second_read=judged.found)
     for kind, key, reason, fields in judged.blocks:
         block(day, kind, key, reason, **fields)
     return judged.found, judged.todays, judged.mixed
@@ -687,6 +693,9 @@ class StartFindings:
     todays: list[str] = field(default_factory=list)
     mixed: list[str] = field(default_factory=list)
     blocks: list[tuple[str, str, str, dict]] = field(default_factory=list)
+    # every finding is a long position in a symbol with an order sent today: what a fill
+    # between the reads can cause, so a second read may clear it (#266)
+    reread_may_clear: bool = True
 
 
 def _start_findings(sent_today: dict[str, OrderState], before: dict[str, dict | None],
@@ -704,6 +713,8 @@ def _start_findings(sent_today: dict[str, OrderState], before: dict[str, dict | 
         if pos.get("side") == "long" and Decimal(pos["qty"]) <= mine:
             continue
         unexplained.add(sym)
+        if pos.get("side") != "long" or not any(o.symbol == sym for o in sent_today.values()):
+            out.reread_may_clear = False
         what = f"a {pos.get('side')} position in {sym} ({pos.get('qty')} shares)"
         why = (f"orders sent today explain only {mine} of them" if mine > 0
                else "not from an order sent today")
@@ -719,6 +730,7 @@ def _start_findings(sent_today: dict[str, OrderState], before: dict[str, dict | 
         if o["id"] in leg_ids:
             continue
         unexplained.add(o["symbol"])
+        out.reread_may_clear = False
         what = f"an open {o['type']} {o['side']} order in {o['symbol']} ({o['id']})"
         out.found.append(what)
         out.blocks.append(("orphan", f"start-of-day-order:{o['id']}",
@@ -726,6 +738,7 @@ def _start_findings(sent_today: dict[str, OrderState], before: dict[str, dict | 
                            + EARLIER_DAY, {"symbol": o["symbol"]}))
     for u in listing["unreadable"]:
         unexplained.add(u.get("symbol"))
+        out.reread_may_clear = False
         what = f"an open order that cannot be read (id {u.get('id')}, symbol {u.get('symbol')})"
         out.found.append(what)
         out.blocks.append(("unreadable_order",
