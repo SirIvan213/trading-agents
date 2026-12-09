@@ -152,7 +152,9 @@ How the calendars are fetched and checked:
 ## Running a trading day (`run_day`)
 
 `python -m pipeline.run_day --scheduled` runs one trading day. It is launched only by the
-Windows Task Scheduler task Ivan sets up ([docs/run_day_task_scheduler.md](docs/run_day_task_scheduler.md)).
+scheduler Ivan sets up: the Windows Task Scheduler task
+([docs/run_day_task_scheduler.md](docs/run_day_task_scheduler.md)) or, on an unattended
+server, the systemd timer `ta-run-day.timer` (#298). Exactly one of the two is enabled on any day.
 Without `--scheduled` it prints the day's plan and calls nothing.
 
 - **The day:** a scan at 09:40 ET over `config/run_day.json`'s universe. Then a decision cycle
@@ -167,7 +169,8 @@ Without `--scheduled` it prints the day's plan and calls nothing.
     billed usage after;
   - 3 FMP requests and 5 Alpha Vantage calls.
 
-  They are kept in `journal/state/` and shared across processes. A cap that is missing,
+  They are kept in `journal/state/` and shared across processes, not across machines: switch
+  between the laptop and the server only between trading days. A cap that is missing,
   invalid or above CLAUDE.md's value refuses to start. A lost or unreadable budget file
   closes the day.
 - **Paper orders with `--send`.** Approved orders go to the Alpaca **paper** account only

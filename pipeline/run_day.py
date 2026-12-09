@@ -1,12 +1,14 @@
-"""run_day: one trading day of decisions, launched by Windows Task Scheduler (Phase 5 PR 6, #156).
+"""run_day: one trading day of decisions, launched by Ivan's scheduler (Phase 5 PR 6, #156):
+the Windows Task Scheduler task, or the systemd timer ta-run-day.timer on his server (#298).
 
     python -m pipeline.run_day               # dry run: prints the day's plan, calls nothing
-    python -m pipeline.run_day --scheduled   # what the scheduled task runs (billed calls)
+    python -m pipeline.run_day --scheduled   # what Ivan's scheduler runs (billed calls)
 
-CLAUDE.md rule 6 pre-approves run_day's Claude, FMP and Alpha Vantage calls only when the task
-Ivan set up launched it, `paper` is true, and all four daily caps are enforced in code. So:
-  - billed calls happen only with --scheduled, which only the task passes; without it run_day
-    prints its plan and exits (NOT_SCHEDULED), touching no data source and no client;
+CLAUDE.md rule 6 pre-approves run_day's Claude, FMP and Alpha Vantage calls only when the
+scheduler Ivan set up launched it, `paper` is true, and all four daily caps are enforced in
+code. So:
+  - billed calls happen only with --scheduled, which only that scheduler passes; without it
+    run_day prints its plan and exits (NOT_SCHEDULED), touching no data source and no client;
   - it refuses to start (REFUSED) for a missing or invalid config/run_day.json or cap
     (pipeline/budget.py), an invalid limits config, or `paper` not true;
   - a broker (--send, Alpaca PAPER only) is allowed only while the reconciler (#155) and the
@@ -1193,7 +1195,7 @@ def _plan(config: RunDayConfig, now: datetime) -> str:
             f"{config.candidates_per_cycle} decisions per cycle; caps: {c.max_decisions} "
             f"decisions, {c.max_tokens} tokens, FMP {c.max_fmp_requests}, Alpha Vantage "
             f"{c.max_av_calls}; universe {len(config.universe)} symbols. Nothing was called. "
-            "The scheduled task passes --scheduled.")
+            "Ivan's scheduler passes --scheduled.")
 
 
 def main(argv: list[str] | None = None, *, clock: Callable[[], datetime] = wall_clock,
@@ -1201,7 +1203,8 @@ def main(argv: list[str] | None = None, *, clock: Callable[[], datetime] = wall_
     p = argparse.ArgumentParser(prog="python -m pipeline.run_day", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--scheduled", action="store_true",
-                   help="make billed calls (only Ivan's scheduled task passes it)")
+                   help="make billed calls (only Ivan's scheduler passes it: the Task "
+                        "Scheduler task, or ta-run-day.service on his server)")
     p.add_argument("--send", action="store_true",
                    help="send approved orders to the Alpaca PAPER account (refused unless the "
                         "reconciler and the flat-by job declare RUN_DAY_READY)")
@@ -1231,7 +1234,7 @@ def main(argv: list[str] | None = None, *, clock: Callable[[], datetime] = wall_
 
 def _build_live(config: RunDayConfig, *, clock: Callable[[], datetime], send: bool) -> Day:
     """The real day: env keys from .env, the metered client and data, the journal. Only
-    reached with --scheduled (the task)."""
+    reached with --scheduled (Ivan's scheduler)."""
     from pipeline.metering import MeteredClient, metered_live_data
     from pipeline.smoke_common import ROOT, load_dotenv
 
