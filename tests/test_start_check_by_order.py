@@ -562,3 +562,68 @@ def test_the_re_read_happens_inside_the_action_lock(tmp_path, monkeypatch):
     counted(day, monkeypatch, "list_positions", before=probe)
     check(day)
     assert held == [True, True]
+
+
+def _outside_the_lock() -> bool:
+    """True when another thread can take ACTION_LOCK (this one's hold is re-entrant)."""
+    got: list[bool] = []
+
+    def try_lock():
+        if rd.ACTION_LOCK.acquire(blocking=False):
+            rd.ACTION_LOCK.release()
+            got.append(True)
+        else:
+            got.append(False)
+
+    t = threading.Thread(target=try_lock)
+    t.start()
+    t.join()
+    return got[0]
+
+
+def test_a_failed_re_read_writes_the_first_blocks_outside_the_lock(tmp_path, monkeypatch):
+    """The journal's lock is never waited for under the broker lock."""
+    sim, faulty, day, clock, dec, out = paper_day(tmp_path, monkeypatch, start=RESTART)
+    today_trade(sim, day)
+    _leftover_shares(sim)
+
+    def fail_second(k):
+        if k == 2:
+            raise rd.BrokerError("GET /v2/positions failed: HTTP 500")
+
+    counted(day, monkeypatch, "list_positions", before=fail_second)
+    real_block = rd.block
+    free: list[bool] = []
+
+    def probed(*a, **kw):
+        free.append(_outside_the_lock())
+        return real_block(*a, **kw)
+
+    monkeypatch.setattr(rd, "block", probed)
+    assert check(day) is None
+    assert free == [True]
+    assert [b["key"] for b in blocks(day.journal)] == ["start-of-day:SPY"]
+
+
+def test_the_same_findings_in_another_order_are_not_journaled_as_a_change(tmp_path,
+                                                                          monkeypatch):
+    sim, faulty, day, clock, dec, out = paper_day(tmp_path, monkeypatch, start=RESTART)
+    for symbol in ("SPY", "QQQ"):
+        cid = sent(day.journal, symbol=symbol, at=SENT_AT)
+        sim.add_entry(cid, symbol=symbol)
+        sim.fill(cid)
+        sim.positions[symbol] += 1  # an earlier day's share beside today's
+    real = day.broker.list_positions
+    k = {"n": 0}
+
+    def reversed_second():
+        k["n"] += 1
+        got = real()
+        return got if k["n"] == 1 else list(reversed(got))
+
+    monkeypatch.setattr(day.broker, "list_positions", reversed_second)
+    found, todays, mixed = check(day)
+    assert k["n"] == 2 and len(found) == 2
+    assert entries(day, "run_day_start_reread") == []
+    assert sorted(b["key"] for b in blocks(day.journal)) == ["start-of-day:QQQ",
+                                                             "start-of-day:SPY"]

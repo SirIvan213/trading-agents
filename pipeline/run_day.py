@@ -643,6 +643,7 @@ def broker_start_check(day: Day, today: date
     are the paper-account check's. Today's orders are looked up before AND after the
     positions read (held_by_today)."""
     broker = day.reconcile_broker or day.broker
+    reread_failed: Exception | None = None
     try:
         orders = day.journal.orders()
         sent_today = {cid: o for cid, o in orders.items()
@@ -654,16 +655,18 @@ def broker_start_check(day: Day, today: date
             if first.found and first.reread_may_clear:  # #266: once more before blocking
                 try:
                     judged = _start_findings(sent_today, *_start_read(broker, sent_today))
-                except Exception:  # noqa: BLE001 - the first read's blocks are never lost
-                    for kind, key, reason, fields in first.blocks:
-                        block(day, kind, key, reason, **fields)
-                    raise
+                except Exception as exc:  # noqa: BLE001 - the first read's blocks are kept
+                    reread_failed = exc
+        if reread_failed is not None:  # written outside the broker lock, then re-raised
+            for kind, key, reason, fields in first.blocks:
+                block(day, kind, key, reason, **fields)
+            raise reread_failed
     except (BrokerError, JournalError, KeyError, TypeError, ValueError,
             ArithmeticError) as exc:
         day.alert(f"the start-of-day broker check failed ({type(exc).__name__}: {exc}): no "
                   "decisions today (fail closed)")
         return None
-    if judged.found != first.found:  # the re-read changed the findings: on the record
+    if sorted(judged.found) != sorted(first.found):  # the re-read changed the findings
         day.write("the start-of-day broker check read the broker again: first read "
                   + ("; ".join(first.found) or "-") + "; second read "
                   + ("; ".join(judged.found) or "nothing unexplained"))
