@@ -3,9 +3,11 @@
 # installs, enables, starts, restarts or resets it. Install as a systemd --user unit of the
 # `trader` user, with linger: docs/server_setup.md. %h is that user's home.
 #
-# Started by ta-run-day.timer (Mon-Fri 09:25 New York). Ivan may also start it by hand after a
-# failure: `systemctl --user start ta-run-day.service` (rule 6). Never run two runners: the
-# laptop's Task Scheduler tasks are disabled before this timer is enabled.
+# Started by ta-run-day.timer (Mon-Fri 09:25 New York). Ivan may also start it by hand
+# (`systemctl --user start ta-run-day.service`, rule 6) after a failure (a crash, a held day,
+# or a refusal to start Ivan has fixed; not a stop Ivan or the deadline asked for, and not
+# another run_day already running), or after a reboot he did not make. Never run two
+# runners: the laptop's Task Scheduler tasks are disabled before this timer is enabled.
 
 [Unit]
 Description=trading-agents run_day (Alpaca PAPER)
@@ -41,7 +43,8 @@ RestartPreventExitStatus=2 3 4 5 6
 SuccessExitStatus=6
 KillSignal=SIGTERM
 # Still running 120 s after the stop's SIGTERM: SIGKILL. The unit fails (OnFailure pages) but
-# never restarts after a stop. Only a kill systemd did not ask for (the OOM killer) restarts.
+# never restarts after a stop, and under rule 6 it is still a stop, not a failure. Only a kill
+# outside a stop job (the OOM killer, or `systemctl kill`) restarts.
 TimeoutStopSec=120
 # No RuntimeMaxSec: it counts from each start, so a late catch-up start (Persistent=true) would
 # be stopped mid-session. The wall-clock stop is ta-run-day-deadline.timer at 16:25 New York.
