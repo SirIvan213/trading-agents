@@ -18,8 +18,9 @@ only what is different on the server.
   restarts or resets them, and no Claude Code session runs on the server.
 - **Rule 6 covers the server.** Billed calls are pre-approved when `ta-run-day.timer` starts
   run_day, when systemd restarts it under its policy, or when you start the unit by hand
-  after a failure (`systemctl --user start ta-run-day.service`). Typing
-  `python -m pipeline.run_day --scheduled` yourself is not covered.
+  (`systemctl --user start ta-run-day.service`) after a failure or after a reboot you did not
+  make, such as the provider's maintenance. Every such start goes through the start-of-day
+  broker check. Typing `python -m pipeline.run_day --scheduled` yourself is not covered.
 
 **What runs (all times New York):**
 
@@ -354,6 +355,8 @@ All in `~/bin`, over SSH from the phone. The Alpaca paper dashboard stays the la
 | `ta-flatten-now` | Asks first (`--yes` skips the question). Then `ta-stop`, then stops run_day (a last reconcile pass), then `pipeline.flatten --now`, and says what the result means: 0 flat, 1 not flat (dashboard), 4 run_day still watching, 5 market closed (dashboard). run_day stays stopped for the day; STOP stays set until `ta-resume`. |
 
 After `ta-flatten-now`, nothing starts run_day again that day unless you start it by hand.
+That stop was yours, not a failure or a reboot you did not make, so rule 6's standing
+approval does not cover starting it again that day: it is a manual run.
 
 Logs: `journalctl --user -u ta-run-day.service --since today` (the console output), and the
 project journal, `~/trading-agents/journal/decisions.jsonl`. For example, today's starts,
@@ -386,12 +389,14 @@ Every start goes through the start-of-day check: anything at the broker that tod
 not explain holds the day (exit 5, an alert, no restart). The daily caps continue where they
 were; a restart never resets them.
 
-**A reboot in the middle of the day** (a provider maintenance) stops run_day through its stop
-path (exit 6), and nothing starts it again: today's 09:25 has already run. The watchdog says
-run_day stopped. systemd records that as a normal stop, not a failure, and rule 6 (#309)
-covers a by-hand start only after a failure. Whether a reboot you did not ask for counts is
-**your decision, still open on #309**; settle it before the trip. Until then, treat it like
-any manual run: no start without your explicit approval for that day.
+**A reboot in the middle of the day** (the provider's maintenance, say) stops run_day
+through its stop path (exit 6; a hard reset skips even that, with no last reconcile pass),
+and nothing starts it again: today's 09:25 has already run. The watchdog says run_day
+stopped. systemd records that as a normal stop, not a failure, but rule 6 covers a by-hand
+start after a reboot you did not make too: run `systemctl --user start ta-run-day.service`
+(no `reset-failed` needed). The start goes through the start-of-day check like any other,
+and the caps continue where they were. A reboot you made yourself during the day (never do
+one, see the checklist) is not covered.
 
 A server that was down at 09:25 starts run_day as soon as it boots.
 
