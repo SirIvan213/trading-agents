@@ -2,8 +2,17 @@
 
 `pipeline.run_day` runs one trading day of decisions. CLAUDE.md rule 6 pre-approves its billed
 calls (Claude, FMP, Alpha Vantage) only when **this task**, the one Ivan sets up, launches it,
-with `paper: true` and all four daily caps enforced. A Claude Code session never creates or
-changes this task, and never starts `run_day`.
+with `paper: true` and all four daily caps enforced. Clicking **Run** on this task yourself
+after a failure (a crash, a held day, or a refusal to start you have fixed; not a stop you or a
+deadline asked for, such as **End task** or the task's time limits, and not another run_day
+already running), or after a reboot you did not make (a power cut, for example), counts as the
+task too: it starts with the same flags, through the same start-of-day broker check, under the
+same daily caps. Typing `python -m pipeline.run_day --scheduled` yourself does not. A Claude
+Code session never creates or changes this task, and never starts `run_day`.
+
+**Running on a Linux server instead** (unattended, for travel): see
+[server_setup.md](server_setup.md). Exactly one runner on any day: disable both tasks here
+before the server's timers are enabled, and switch only between trading days.
 
 Times below are **Pacific**, the PC's clock. New York and Pacific change to and from daylight
 time on the same dates, so 6:30 AM Pacific is always 9:30 AM New York.
