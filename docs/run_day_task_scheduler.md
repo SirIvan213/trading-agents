@@ -5,6 +5,10 @@ calls (Claude, FMP, Alpha Vantage) only when **this task**, the one Ivan sets up
 with `paper: true` and all four daily caps enforced. A Claude Code session never creates or
 changes this task, and never starts `run_day`.
 
+**Running on a Linux server instead** (unattended, for travel): see
+[server_setup.md](server_setup.md). Exactly one runner on any day: disable both tasks here
+before the server's timers are enabled, and switch only between trading days.
+
 Times below are **Pacific**, the PC's clock. New York and Pacific change to and from daylight
 time on the same dates, so 6:30 AM Pacific is always 9:30 AM New York.
 
