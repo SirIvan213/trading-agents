@@ -615,7 +615,11 @@ def broker_start_check(day: Day, today: date
       - a position, unless it is long and no larger than what today's orders still hold
         (held_by_today). Partly explained is unexplained: a position larger than today's
         fills explain is blocked in full;
-      - an open order that cannot be read.
+      - an open order that cannot be read;
+      - a position that cannot be read (#322): no usable symbol, side or quantity (a
+        finite number other than 0; above 0 for a long, as Alpaca reports a short's below
+        0). It is unexplained and blocked like any other, as pipeline.reconcile does, never
+        a reason to stop judging the rest.
     So an earlier day's leftover (or something placed by hand) in a symbol also traded today
     holds the day like any other, on a run_day restart too. A close the reconciler placed (at
     the flat-by, or for an orphan or an unprotected position) has an Alpaca-made id that
@@ -709,20 +713,28 @@ def _start_findings(sent_today: dict[str, OrderState], before: dict[str, dict | 
     held, leg_ids = held_by_today(sent_today, before, after)
     unexplained: set[str | None] = set()
     for pos in positions:
-        sym = pos["symbol"]
-        mine = held.get(sym, Decimal(0))
+        sym, side, qty = _position_fields(pos)
+        mine = held.get(sym, Decimal(0)) if sym is not None else Decimal(0)
         if mine > 0:
-            out.todays.append(f"{sym} position ({pos.get('qty')} shares)")
-        if pos.get("side") == "long" and Decimal(pos["qty"]) <= mine:
+            out.todays.append(f"{sym} position ({qty} shares)")
+        shares = _shares(qty)
+        readable = (sym is not None and shares is not None
+                    and (side == "short" and shares != 0 or side == "long" and shares > 0))
+        if readable and side == "long" and shares <= mine:
             continue
         unexplained.add(sym)
-        if pos.get("side") != "long" or not any(o.symbol == sym for o in sent_today.values()):
-            out.reread_may_clear = False
-        what = f"a {pos.get('side')} position in {sym} ({pos.get('qty')} shares)"
-        why = (f"orders sent today explain only {mine} of them" if mine > 0
-               else "not from an order sent today")
+        if not readable or side != "long" or not any(o.symbol == sym
+                                                     for o in sent_today.values()):
+            out.reread_may_clear = False  # a fill between the reads cannot cause it
+        if not readable:  # #322: unexplained, blocked like any other
+            what = f"a position that cannot be read (symbol {sym or 'unreadable'})"
+            why = "it cannot be judged"
+        else:
+            what = f"a {side} position in {sym} ({qty} shares)"
+            why = (f"orders sent today explain only {mine} of them" if mine > 0
+                   else "not from an order sent today")
         out.found.append(f"{what}: {why}")
-        out.blocks.append(("orphan", f"start-of-day:{sym}",
+        out.blocks.append(("orphan", f"start-of-day:{sym or 'unreadable-position'}",
                            f"{what} at the start of the day, {why}: " + EARLIER_DAY,
                            {"symbol": sym}))
     for o in listing["orders"]:
@@ -753,6 +765,30 @@ def _start_findings(sent_today: dict[str, OrderState], before: dict[str, dict | 
     any_today = {o.symbol for o in sent_today.values()}
     out.mixed = sorted(s for s in any_today & unexplained if s is not None)
     return out
+
+
+def _position_fields(pos: object) -> tuple[str | None, object, object]:
+    """(symbol, side, qty) of one position from the broker (#322). The symbol is the
+    broker's text, stripped, when it is 1 to 32 printable ASCII characters (an odd one is
+    still named in its block), else None. Never raises."""
+    if not isinstance(pos, dict):
+        return None, None, None
+    raw = pos.get("symbol")
+    text = raw.strip() if isinstance(raw, str) else ""
+    ok = 0 < len(text) <= 32 and text.isascii() and text.isprintable()
+    return (text if ok else None), pos.get("side"), pos.get("qty")
+
+
+def _shares(qty: object) -> Decimal | None:
+    """A position's quantity as a finite Decimal, else None (unreadable, #322). Never
+    raises."""
+    if isinstance(qty, bool):
+        return None
+    try:
+        shares = Decimal(str(qty))
+        return shares if shares.is_finite() else None
+    except (TypeError, ValueError, ArithmeticError):
+        return None
 
 
 def _held_unwatched(day: Day, todays: list[str] | None = None,
