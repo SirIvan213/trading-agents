@@ -276,7 +276,8 @@ def test_a_position_the_check_cannot_read_is_blocked_and_holds_the_day(tmp_path,
     assert rd.run_day(day, limits=LIMITS) == rd.HELD
     assert_held_untouched(sim, day, dec, before)
     assert [b["key"] for b in blocks(day.journal)] == ["start-of-day:SPY"]
-    assert any("a position that cannot be read (symbol SPY)" in m for m in alerts(day))
+    assert any("a position that cannot be read (symbol SPY, side 'long', qty 'lots')" in m
+               for m in alerts(day))
 
 
 def test_a_reply_the_check_cannot_read_holds_the_day(tmp_path, monkeypatch):

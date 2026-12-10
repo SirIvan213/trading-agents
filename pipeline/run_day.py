@@ -619,7 +619,8 @@ def broker_start_check(day: Day, today: date
       - a position that cannot be read (#322): no usable symbol, side or quantity (a
         finite number other than 0; above 0 for a long, as Alpaca reports a short's below
         0). It is unexplained and blocked like any other, as pipeline.reconcile does, never
-        a reason to stop judging the rest.
+        a reason to stop judging the rest. So is every position in a symbol the broker lists
+        more than once (one position per symbol: each alone could hide the other).
     So an earlier day's leftover (or something placed by hand) in a symbol also traded today
     holds the day like any other, on a run_day restart too. A close the reconciler placed (at
     the flat-by, or for an orphan or an unprotected position) has an Alpaca-made id that
@@ -642,10 +643,11 @@ def broker_start_check(day: Day, today: date
     Returns (those, what of today's is at the broker: positions and working entries, the
     symbols with an order sent today that also hold something unexplained: --now leaves all
     of such a symbol alone, #265), ([], ...) when clean; None when the broker cannot be
-    checked, or replies with something this check cannot read (the caller holds the day:
-    fail closed). Reads only: nothing is closed or cancelled (decision 8). The account flags
-    are the paper-account check's. Today's orders are looked up before AND after the
-    positions read (held_by_today)."""
+    checked, or its positions reply is not a list, or an order lookup or the open orders
+    cannot be read (the caller holds the day: fail closed; a single position it cannot read
+    is blocked instead, #322). Reads only: nothing is closed or cancelled (decision 8). The
+    account flags are the paper-account check's. Today's orders are looked up before AND
+    after the positions read (held_by_today)."""
     broker = day.reconcile_broker or day.broker
     reread_failed: Exception | None = None
     try:
@@ -712,25 +714,31 @@ def _start_findings(sent_today: dict[str, OrderState], before: dict[str, dict | 
     out = StartFindings()
     held, leg_ids = held_by_today(sent_today, before, after)
     unexplained: set[str | None] = set()
-    for pos in positions:
-        sym, side, qty = _position_fields(pos)
+    read = [_position_fields(pos) for pos in positions]
+    listed = [sym for sym, _side, _qty in read if sym is not None]
+    for sym, side, qty in read:
         mine = held.get(sym, Decimal(0)) if sym is not None else Decimal(0)
-        if mine > 0:
-            out.todays.append(f"{sym} position ({qty} shares)")
         shares = _shares(qty)
+        if mine > 0:
+            out.todays.append(f"{sym} position ({_shown(shares, qty)} shares)")
         readable = (sym is not None and shares is not None
                     and (side == "short" and shares != 0 or side == "long" and shares > 0))
-        if readable and side == "long" and shares <= mine:
+        twice = sym is not None and listed.count(sym) > 1
+        if readable and not twice and side == "long" and shares <= mine:
             continue
         unexplained.add(sym)
-        if not readable or side != "long" or not any(o.symbol == sym
-                                                     for o in sent_today.values()):
+        if not readable or twice or side != "long" or not any(o.symbol == sym
+                                                              for o in sent_today.values()):
             out.reread_may_clear = False  # a fill between the reads cannot cause it
         if not readable:  # #322: unexplained, blocked like any other
-            what = f"a position that cannot be read (symbol {sym or 'unreadable'})"
+            what = (f"a position that cannot be read (symbol {sym or 'unreadable'}, side "
+                    f"{_shown(None, side)}, qty {_shown(None, qty)})")
             why = "it cannot be judged"
+        elif twice:
+            what = f"a {side} position in {sym} ({shares} shares)"
+            why = "the broker lists more than one position in it"
         else:
-            what = f"a {side} position in {sym} ({qty} shares)"
+            what = f"a {side} position in {sym} ({shares} shares)"
             why = (f"orders sent today explain only {mine} of them" if mine > 0
                    else "not from an order sent today")
         out.found.append(f"{what}: {why}")
@@ -769,14 +777,21 @@ def _start_findings(sent_today: dict[str, OrderState], before: dict[str, dict | 
 
 def _position_fields(pos: object) -> tuple[str | None, object, object]:
     """(symbol, side, qty) of one position from the broker (#322). The symbol is the
-    broker's text, stripped, when it is 1 to 32 printable ASCII characters (an odd one is
-    still named in its block), else None. Never raises."""
+    broker's text exactly as given (an odd one never matches today's orders and is named in
+    its block) when it is 1 to 32 printable ASCII characters with no surrounding space, else
+    None. Never stripped or upper-cased: " SPY" must not match today's SPY. Never raises."""
     if not isinstance(pos, dict):
         return None, None, None
     raw = pos.get("symbol")
-    text = raw.strip() if isinstance(raw, str) else ""
-    ok = 0 < len(text) <= 32 and text.isascii() and text.isprintable()
-    return (text if ok else None), pos.get("side"), pos.get("qty")
+    ok = (isinstance(raw, str) and 0 < len(raw) <= 32 and raw == raw.strip()
+          and raw.isascii() and raw.isprintable())
+    return (raw if ok else None), pos.get("side"), pos.get("qty")
+
+
+def _shown(shares: Decimal | None, raw: object) -> str:
+    """A quantity or side for an alert: the Decimal when there is one, else a short repr
+    (never a long or multi-line text in the journal)."""
+    return str(shares) if shares is not None else repr(raw)[:24]
 
 
 def _shares(qty: object) -> Decimal | None:
