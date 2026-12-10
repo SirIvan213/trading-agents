@@ -442,8 +442,8 @@ def test_the_heartbeat_is_rewritten_while_waiting(tmp_path, monkeypatch):
     beats = []
     real = rd.Day.beat
 
-    def spy(self, phase=None):
-        real(self, phase)
+    def spy(self, phase=None, **kw):
+        real(self, phase, **kw)
         beats.append(self.clock())
 
     monkeypatch.setattr(rd.Day, "beat", spy)
@@ -691,8 +691,8 @@ def test_s10_the_heartbeat_keeps_beating_during_a_decision(tmp_path, monkeypatch
     beats_during = []
     real = rd.Day.beat
 
-    def spy(self, phase=None):
-        real(self, phase)
+    def spy(self, phase=None, **kw):
+        real(self, phase, **kw)
         if dec.calls and self.phase.startswith("deciding"):
             beats_during.append(1)
 
