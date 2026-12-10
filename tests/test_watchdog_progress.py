@@ -204,7 +204,7 @@ def test_a_day_without_a_progress_field_still_beats(tmp_path):
     own fixture once was) writes the heartbeat without a stamp."""
     fake = SimpleNamespace(phase="starting", budget=None, clock=lambda: TUE,
                            state_dir=tmp_path, heartbeat_path=tmp_path / "hb.json")
-    rd.Day.beat(fake, "deciding SA")
+    assert rd.Day.beat(fake, "deciding SA") is None
     body = wd.read_heartbeat(tmp_path / "hb.json")
     assert body["phase"] == "deciding SA" and "progress_at" not in body
 
@@ -239,9 +239,10 @@ def test_watching_until_flat_stamps_progress_when_its_reads_fail(tmp_path, monke
     real = rd.Day.beat
 
     def spy(self, phase=None, **kw):
-        real(self, phase, **kw)
+        why = real(self, phase, **kw)
         if "within_s" in kw:
             stamps.append((self.clock(), kw["within_s"]))
+        return why
 
     monkeypatch.setattr(rd.Day, "beat", spy)
     rd.watch_until_flat(day, TUE.date())

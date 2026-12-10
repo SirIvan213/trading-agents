@@ -161,6 +161,10 @@ HELD = 5
 STOPPED = 6  # Ctrl+C or a stop signal (SIGTERM) during the run
 
 HEARTBEAT_S = 30.0
+# #332: the heartbeat thread alerts once after this many failed beats in a row: 2 x 30 s, a
+# beat before pipeline.watchdog.HEARTBEAT_STALE_S (90 s) can page "stale heartbeat", so run_day's
+# own alert says it is alive first (a test keeps them in step). One failed beat never alerts.
+PULSE_ALERT_AFTER = 2
 CLOSE_WARNING = timedelta(minutes=3)  # not flat this long before the close: alert (#135)
 # The reconciler (#155) and the flat-by job (#135): run_day refuses a broker unless both
 # declare RUN_DAY_READY = True (the #199 runner-ordering note on #156).
@@ -303,11 +307,23 @@ class Day:
         self.write(f"\aALERT: {message}")
         self.notify_alert(message)
 
-    def beat(self, phase: str | None = None, *, within_s: float | None = None) -> None:
+    def beat(self, phase: str | None = None, *, within_s: float | None = None) -> str | None:
         """Rewrite the heartbeat file (best effort). Only the main thread passes `within_s`:
         its progress stamp (#304), now, and how long the step it is in may take. The heartbeat
         and reconciler threads never pass it, so they never make a hung main thread look
-        alive."""
+        alive.
+
+        Never raises (#332): returns None when the file was rewritten, else why it was not
+        (the error's type and message). The heartbeat thread counts those; other callers go
+        on, and the file simply ages."""
+        try:
+            Day._beat(self, phase, within_s)  # by name: a stand-in day (tests, the UI's) too
+        except Exception as exc:  # noqa: BLE001 - a heartbeat never stops its caller
+            return f"{type(exc).__name__}: {exc}"
+        return None
+
+    def _beat(self, phase: str | None, within_s: float | None) -> None:
+        """beat()'s body: raises when the file is not rewritten (beat() catches it)."""
         if phase:
             self.phase = phase
         if within_s is not None:
@@ -343,11 +359,9 @@ class Day:
             except Exception:  # noqa: BLE001 - a stamp beat() did not set is left out, never
                 stamp = {}  # the heartbeat (and the watchdog then makes no hung check)
             body.update(stamp)
-        try:
-            self.state_dir.mkdir(parents=True, exist_ok=True)
-            atomic_write_text(self.heartbeat_path, json.dumps(body, sort_keys=True))  # #213
-        except OSError:
-            pass  # best effort: the next beat follows; no temp file is left behind
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        # #213; on an error no temp file is left behind, and the next beat follows
+        atomic_write_text(self.heartbeat_path, json.dumps(body, sort_keys=True))
 
     def wait_until(self, when: datetime, phase: str) -> None:
         """Sleep until `when`, rewriting the heartbeat (and the main thread's progress) at
@@ -967,8 +981,17 @@ def _stopped(day: Day) -> int:
         day.notifier.job("summary", summary_job(day.journal, day.started_day, counts, reason))
     # after a normal end the heartbeat already says "ended": a watchdog must not page for a
     # day that is over
-    day.beat("ended" if day.ended else "stopped")
+    _last_beat(day, "ended" if day.ended else "stopped")
     return STOPPED
+
+
+def _last_beat(day: Day, phase: str) -> None:
+    """The day's last heartbeat. Its failure is printed (#332): no thread beats after it, so
+    the watchdog would otherwise page a day that is over with nothing saying why."""
+    why = day.beat(phase)
+    if why is not None:
+        day.write(f"the last heartbeat ({phase}) was not written ({why}): the watchdog may "
+                  "report run_day stale although its day is over")
 
 
 def _stop_on_signal(signum: int, frame: Any) -> None:
@@ -1110,8 +1133,33 @@ class _Pulse(threading.Thread):
 
     def run(self) -> None:
         period = self.day.pulse_s if self.day.pulse_s is not None else HEARTBEAT_S
+        failed = 0  # beats in a row that did not rewrite the file (#332)
         while not self._stop_event.wait(period):
-            self.day.beat()
+            try:
+                why = self.day.beat()
+            except Exception as exc:  # noqa: BLE001 - beat() never raises; if it ever did,
+                why = f"{type(exc).__name__}: {exc}"  # the thread still lives (#332)
+            failed = self._after_beat(failed, why)
+
+    def _after_beat(self, failed: int, why: str | None) -> int:
+        """#332: a failed beat is logged once, then the thread keeps beating. PULSE_ALERT_AFTER
+        failures in a row are alerted once (run_day is alive, but the watchdog may soon report
+        its heartbeat stale); a beat that works again is logged. Returns the new count, which
+        a failed log line never changes. Never raises."""
+        count = 0 if why is None else failed + 1
+        try:
+            if why is None:
+                if failed:
+                    self.day.write(f"heartbeat written again after {failed} failed beat(s)")
+            elif count == 1:
+                self.day.write(f"heartbeat not written ({why}); still beating")
+            if count == PULSE_ALERT_AFTER:
+                self.day.alert(f"the heartbeat thread's last {count} beats failed ({why}). "
+                               "run_day is still running, but the watchdog may report its "
+                               "heartbeat stale", error=why)
+        except Exception:  # noqa: BLE001 - logging never ends the heartbeat thread
+            pass
+        return count
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -1325,7 +1373,7 @@ def _end(day: Day, today: date, reason: str) -> int:
     day.write(f"run_day ends: {reason} {counts}")
     # #207: the day's summary, built from the journal in the notify worker
     day.notifier.job("summary", summary_job(day.journal, today, counts, reason))
-    day.beat("ended")
+    _last_beat(day, "ended")
     return OK
 
 
