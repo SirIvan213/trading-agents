@@ -19,8 +19,10 @@ checks it against hard risk limits, and gets approval before anything reaches a
    the kill switch), `check_before_send`, the limits, the daily caps, the reconciler
    or the flat-by. Every auto approval is printed, journaled with its ticket, and
    recorded as `approved_by: "auto_paper"`. `"trading_enabled": false` stops it from
-   the next ticket. Changing the default from `"manual"`, or making it work with live
-   trading, needs Ivan's explicit approval.
+   the next ticket. A ticket already showing is answered yes, then refused at the
+   re-check (journaled as `refused_after_approval`), so no order is approved or sent.
+   Changing the default from `"manual"`, or making it work with live trading, needs
+   Ivan's explicit approval.
 
 2. **Agents never do arithmetic that decides money.** Position size, stops,
    targets and risk verdicts come from functions in `tools/`, never from an LLM.
@@ -101,10 +103,12 @@ checks it against hard risk limits, and gets approval before anything reaches a
    Trader Plus plan: real-time SIP market data for a flat monthly fee, with no per-call
    charge. Requests on that plan are approved without a daily cap: snapshots, bars,
    quotes and trades on the `sip` (or `iex`) feed. They are approved for
-   `pipeline.run_day` and the decision path it runs, for the read-only tools Ivan runs
+   `pipeline.run_day` and the decision path it runs, for the market-data tools Ivan runs
    (`pipeline.check_sip`, `pipeline.scan_replay`, `pipeline.universe_check`), and for
-   the market-data requests of `pipeline.probe_broker`. The probe's `--live` paper
-   orders are not covered by this approval and stay under the normal rules.
+   the market-data requests of `pipeline.probe_broker`. The three tools only read,
+   except `universe_check --write`, which backs up `config/run_day.json` and then
+   replaces its `universe`. The probe's `--live` paper orders are not covered by this
+   approval and stay under the normal rules.
    - This approval covers Alpaca market data only. It never covers another paid source
      and never raises a cap. It never lets a Claude Code session start `run_day` or make
      market-data requests that Ivan did not ask for in that session.
@@ -262,10 +266,12 @@ Ivan's scheduler passes: the Task Scheduler task on his PC or, once set up (#298
 
 **In progress: an unattended server (#298),** so Ivan can travel. run_day will run on a
 small Ubuntu server under systemd, with exactly one runner enabled on any day (the laptop's
-tasks are disabled first). PRs, in order: the headless run_day (#300), the STOP file
-(#303), the watchdog (#306), `flatten --now --if-past-flat-by` (#308), the rule 6 wording,
-the unit templates, and the setup guide with the go/no-go criteria. The second-runner check
-and the UI over Tailscale come after Dec 22.
+tasks are disabled first). Its PRs for the trip are merged: the headless run_day (#300),
+the STOP file (#303), the watchdog (#306), `flatten --now --if-past-flat-by` (#308), the
+rule 6 wording (#309), the unit templates (#311), and the setup guide with the go/no-go
+criteria (#312, `docs/server_setup.md`). Left: Ivan sets up the server, two rehearsal
+days, and the go or no-go on Dec 16. The second-runner check and the UI over Tailscale
+come after Dec 22.
 
 Outside the NYSE session (before 09:30 ET, at or after the close, weekends, holidays, an
 uncovered year), nothing cancels or closes at the broker. It blocks and alerts instead.
@@ -275,12 +281,19 @@ The setup and the first paper day checklist are in `docs/run_day_task_scheduler.
 - **risk-sensitive:**
   - #262 an end-to-end test of a send after the flat-by;
   - #250 the paper probe's stop-leg size after a partial take-profit fill;
-  - #156 and #136 are still open.
+  - #277 run_day reads the limits twice;
+  - #318 and #319 the reconciler's `today_only` and `held_by_today` edge cases;
+  - #327 a long position with a quantity of 0 or below that the reconciler explains away;
+  - #328 a position the broker client cannot read, which holds the day but writes no block.
 - **hardening:**
+  - the unattended server and its watchdog: #298 (the plan), #299, #302, #305, #317,
+    #324, #325, #326, #330;
+  - market data on SIP: #275, #276, #278, #279, #313;
+  - #252 reconciler alert and block edge cases;
   - #259 the uncovered-year flat-by inconsistency;
   - #260 duplicate blocks under `today_only`;
   - #261 the heartbeat pass stamp;
-  - #252 reconciler alert and block edge cases.
+  - #269 the candidate ranking's relative volume (low priority).
 
 Phone notifications (#207) go through ntfy (`pipeline/notify.py`, `NTFY_TOPIC` in `.env`). They
 are best effort and off the trading path: nothing that decides, approves, sends, reconciles or
