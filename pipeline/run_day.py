@@ -19,10 +19,12 @@ The day (New York time, the NYSE calendar in tools/market_calendar.py):
      (continued if run_day restarts the same day), a `run_day_start` journal entry;
   2. a weekend, holiday or uncovered year: journaled, no decisions;
   3. start-of-day check (decision 8): an order sent on an earlier day that may still hold a
-     position blocks, alerts and holds the day (HELD): no decisions, nothing closed. With a
-     broker (#209), so does any position or open order AT THE BROKER that no order sent
-     today explains, matched by order, never by symbol (#257: a position larger than
-     today's fills explain holds too), and a broker that cannot be checked (fail closed);
+     position blocks, alerts and holds the day (HELD): no decisions, nothing closed. So does a
+     journal that cannot be read. With a broker (#209), so does any position or open order AT
+     THE BROKER that no order sent today explains, matched by order, never by symbol (#257: a
+     position larger than today's fills explain holds too), and a broker that cannot be
+     checked (fail closed). A held day still journals `run_day_end` (best effort) and sends
+     the day's summary (#296);
   4. the scan at scan_time (09:40 by default, #131: trades and quotes are fresh by then, so
      the 120 s staleness rule applies unchanged), over the configured universe, with the
      listing (#168) and quarterly-reporting (#170) checks;
@@ -1069,8 +1071,15 @@ def _the_day(day: Day, limits: Any, now: datetime, today: date, budget: DailyBud
         return _end(day, today, f"no session ({closed_reason(today)})")
     try:
         held = held_from_earlier_days(day, now)
-    except JournalError as exc:
-        day.alert(f"journal unreadable at the start of day: {exc}")
+    except JournalError as exc:  # #296: held like any other, through _end (its summary).
+        # The dashboard, not _held_unwatched's flatten --now: that reads this journal too.
+        unwatched = (" run_day will not watch or flatten any position today. MANUAL ACTION "
+                     "NEEDED: check the Alpaca paper dashboard" if day.reconciler is not None
+                     else "")
+        why = str(exc).rstrip(".")
+        day.alert(f"journal unreadable at the start of day: {why}. No decisions today (fail "
+                  f"closed).{unwatched}")
+        _end(day, today, "held: the journal cannot be read at the start of day")
         return HELD
     if held:
         block_held(day, held)
