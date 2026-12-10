@@ -19,7 +19,9 @@ The day (New York time, the NYSE calendar in tools/market_calendar.py):
      (continued if run_day restarts the same day), a `run_day_start` journal entry;
   2. a weekend, holiday or uncovered year: journaled, no decisions;
   3. start-of-day check (decision 8): an order sent on an earlier day that may still hold a
-     position blocks, alerts and holds the day (HELD): no decisions, nothing closed. With a
+     position blocks, alerts and holds the day (HELD): no decisions, nothing closed. So does a
+     journal that cannot be read. A held day still journals `run_day_end` (best effort) and
+     sends the day's summary (#296). With a
      broker (#209), so does any position or open order AT THE BROKER that no order sent
      today explains, matched by order, never by symbol (#257: a position larger than
      today's fills explain holds too), and a broker that cannot be checked (fail closed);
@@ -1018,8 +1020,13 @@ def _the_day(day: Day, limits: Any, now: datetime, today: date, budget: DailyBud
         return _end(day, today, f"no session ({closed_reason(today)})")
     try:
         held = held_from_earlier_days(day, now)
-    except JournalError as exc:
-        day.alert(f"journal unreadable at the start of day: {exc}")
+    except JournalError as exc:  # #296: held like any other, through _end (its summary)
+        unwatched = (" run_day will not watch or flatten any position today. MANUAL ACTION "
+                     "NEEDED: check the Alpaca paper dashboard" if day.reconciler is not None
+                     else "")
+        day.alert(f"journal unreadable at the start of day: {exc}. No decisions today "
+                  f"(fail closed).{unwatched}")
+        _end(day, today, "held: the journal cannot be read at the start of day")
         return HELD
     if held:
         block_held(day, held)
