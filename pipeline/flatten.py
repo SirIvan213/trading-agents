@@ -356,8 +356,7 @@ def flatten_now(rec: Any, broker: Any, *, clock: Callable[[], datetime],
     while True:
         with ACTION_LOCK:
             report = rec.pass_once()
-        for a in report.get("actions", []):
-            write(f"  {a}")
+        _print_pass(report, write)
         left, alone = _today_left(broker, rec.earlier_day)
         if left == []:
             if alone:
@@ -372,11 +371,23 @@ def flatten_now(rec: Any, broker: Any, *, clock: Callable[[], datetime],
                                   else "; ".join(left)))
         if market_open(clock()) is not True:
             with ACTION_LOCK:
-                rec.pass_once(final=True)
+                _print_pass(rec.pass_once(final=True), write)
             write("the market has closed with something still open: MANUAL ACTION NEEDED in "
                   "the Alpaca paper dashboard")
             return NOT_FLAT
         sleep(poll_s)
+
+
+def _print_pass(report: dict, write: Callable[[str], None]) -> None:
+    """What one --now pass did, what a failed read left alone this pass (an acting pass's
+    `would` lists only that, #318) and a re-read that changed what it found (#318)."""
+    for line in [*report.get("actions", []), *report.get("would", [])]:
+        write(f"  {line}")
+    reread = report.get("reread")
+    if reread:
+        write("  read the broker again before blocking: first read "
+              + ("; ".join(reread["first_read"]) or "-") + "; second read "
+              + ("; ".join(reread["second_read"]) or "nothing unexplained"))
 
 
 def main(argv: list[str] | None = None, *, broker: Any = None, journal: Any = None,
