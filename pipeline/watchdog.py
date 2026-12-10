@@ -10,7 +10,12 @@ day, notifies the phone when run_day looks dead or stopped:
   - the heartbeat phase "stopped" (Ctrl+C or a stop signal, #298 PR 1);
   - with a broker, no reconcile pass completed for RECONCILE_STALE_S, unless a pass has been
     under way for less than PASS_RUNNING_S (a flat-by pass waits for its fills), or this run_day
-    process started less than START_GRACE_S ago.
+    process started less than START_GRACE_S ago;
+  - run_day's main thread hung (#304): its progress stamp ("progress_at") older than the bound
+    run_day wrote for the step it is in ("progress_within_s", at most PROGRESS_MAX_S), while
+    the background heartbeat keeps beating. A wait between cycles stamps its progress at every
+    heartbeat, so it is never reported; a scan, a decision or a round of watching until flat
+    has its own, longer bound (pipeline.run_day).
 
 It stays quiet outside that window, on a day with no session, and once the phase is "ended"
 (run_day finished its day; a held day alerts by itself). A problem is sent again at most every
@@ -19,8 +24,7 @@ comes first, one high-priority notification says it was never cleared. A stop wi
 set (Ivan's own) is sent once. On Linux it also warns when the clock is not synchronized
 (timedatectl), at most hourly, and daily when the market calendar does not cover the year.
 
-What it cannot see: a run_day whose main thread hangs while its background heartbeat thread
-keeps beating (the reconciler check catches that only with a broker).
+A run_day that writes no progress stamp (one from before #304) gets no hung check.
 
 healthchecks.io (D4 on #298, optional): with HEALTHCHECKS_URL set, each run pings the check:
 a fail ping when run_day looks dead, stopped or not started (or its reconciler stale), or when
@@ -51,7 +55,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -79,6 +83,9 @@ HEARTBEAT_STALE_S = 90  # 3 x pipeline.run_day.HEARTBEAT_S (a test keeps them in
 RECONCILE_STALE_S = 120  # pipeline.flatten.BACKSTOP_STALE_S (a test keeps them in step)
 PASS_RUNNING_S = 300  # pipeline.flatten.PASS_RUNNING_S: longer, a pass under way is hung
 START_GRACE_S = 120  # a run_day just (re)started has not made its first pass yet
+# #304: the longest step bound accepted from the heartbeat: a larger (or odd) value is capped,
+# so a hung main thread is reported within this. Above every bound run_day writes (a test).
+PROGRESS_MAX_S = 60 * 60
 REALERT_S = 15 * 60
 CLOCK_REALERT_S = 60 * 60
 DAILY_S = 24 * 60 * 60
@@ -98,7 +105,8 @@ RUN_DAY_KEYS = {"not_started": "run_day was not running",
                 "stale": "run_day's heartbeat was stale",
                 "stopped": "run_day was stopped",
                 "stopped_by_ivan": "run_day was stopped (config/STOP set)",
-                "reconciler": "run_day's reconciler was stale"}
+                "reconciler": "run_day's reconciler was stale",
+                "hung": "run_day's main thread made no progress"}
 REALERT = {"clock": CLOCK_REALERT_S, "config": CLOCK_REALERT_S, "calendar": DAILY_S,
            "stopped_by_ivan": None}  # None: once; any other key: REALERT_S
 
@@ -187,21 +195,50 @@ def assess(now: datetime, heartbeat: Mapping[str, Any] | str | None, *,
                        f"run_day's heartbeat is {_age(now, at)} old during market hours: it "
                        f"may have died. {check} The bracket legs still protect an open "
                        "position at the broker.")
-    if "reconciled_at" in hb:  # run_day has a broker (#155)
-        last = _when(hb.get("reconciled_at"))
-        running = _when(hb.get("reconcile_pass_started_at"))
-        if running is not None and (now - running).total_seconds() <= PASS_RUNNING_S:
-            return None  # a pass under way (a flat-by pass waits for its fills)
-        if last is None and seen_since is not None and \
-                (now - seen_since).total_seconds() <= START_GRACE_S:
-            return None  # just (re)started: its first pass is coming
-        if last is None or (now - last).total_seconds() > RECONCILE_STALE_S:
-            ago = "has not completed a pass" if last is None else \
-                f"last completed a pass {_age(now, last)} ago"
-            return _urgent("reconciler", "run_day's reconciler is stale",
-                           f"run_day is running but its reconciler {ago}: fills and closes "
-                           f"are not being followed. {check}")
+    return _reconciler(now, hb, seen_since, check) or _hung(now, hb, check)
+
+
+def _reconciler(now: datetime, hb: Mapping[str, Any], seen_since: datetime | None,
+                check: str) -> Finding | None:
+    """With a broker (#155): no reconcile pass completed for too long."""
+    if "reconciled_at" not in hb:
+        return None
+    last = _when(hb.get("reconciled_at"))
+    running = _when(hb.get("reconcile_pass_started_at"))
+    if running is not None and (now - running).total_seconds() <= PASS_RUNNING_S:
+        return None  # a pass under way (a flat-by pass waits for its fills)
+    if last is None and seen_since is not None and \
+            (now - seen_since).total_seconds() <= START_GRACE_S:
+        return None  # just (re)started: its first pass is coming
+    if last is None or (now - last).total_seconds() > RECONCILE_STALE_S:
+        ago = "has not completed a pass" if last is None else \
+            f"last completed a pass {_age(now, last)} ago"
+        return _urgent("reconciler", "run_day's reconciler is stale",
+                       f"run_day is running but its reconciler {ago}: fills and closes "
+                       f"are not being followed. {check}")
     return None
+
+
+def _hung(now: datetime, hb: Mapping[str, Any], check: str) -> Finding | None:
+    """#304: the main thread's progress stamp older than the bound run_day wrote for its step
+    (capped at PROGRESS_MAX_S), while the heartbeat thread keeps the file fresh. No usable
+    stamp (a run_day from before #304): no check."""
+    since = _when(hb.get("progress_at"))
+    within = hb.get("progress_within_s")
+    if since is None or isinstance(within, bool) or not isinstance(within, (int, float)) \
+            or not within > 0:  # NaN is not > 0
+        return None
+    bound = min(float(within), PROGRESS_MAX_S)
+    if (now - since).total_seconds() <= bound:
+        return None
+    step = str(hb.get("phase"))[:60]
+    watching = (" Its reconciler is current: it still follows fills and closes and flattens "
+                "at the flat-by." if "reconciled_at" in hb else "")
+    return _urgent("hung", "run_day's main thread looks hung",
+                   f"run_day is running (its heartbeat is fresh) but its main thread has made "
+                   f"no progress for {_age(now, since)} in the step \"{step}\" (allowed: "
+                   f"{_age(now, now - timedelta(seconds=bound))}). It may be stuck in a call: "
+                   f"no new decision and no end of day until it moves.{watching} {check}")
 
 
 def clock_finding(synchronized: bool | None) -> Finding | None:

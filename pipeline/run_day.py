@@ -57,7 +57,11 @@ run_day no longer watches the account and does not flatten at the flat-by.
 
 A heartbeat file (journal/state/run_day.heartbeat.json) is rewritten at every step and, by a
 background thread, at least every HEARTBEAT_S seconds of real time, during decisions too: a
-heartbeat older than that means run_day stopped. Alerts are a console line and a journal
+heartbeat older than that means run_day stopped. Only the main thread stamps its progress in
+it (#304): "progress_at", when its current step began or last moved, and "progress_within_s",
+how long that step may legitimately take (a wait, a scan, a decision, a round of watching
+until flat). The watchdog (pipeline/watchdog.py) reports a main thread past that bound as
+hung, even while the background heartbeat keeps beating. Alerts are a console line and a journal
 entry, and a phone notification (#207, pipeline/notify.py: ntfy, best effort, sent by a
 background thread that nothing on the trading path waits for). Notifications also go out for
 each BUY ticket and its answer, fills, closes with realized P&L, and the day's summary.
@@ -161,6 +165,14 @@ SENDING_PREREQUISITES = ("pipeline.reconcile", "pipeline.flatten")
 # Stop starting decisions when fewer tokens than this are left: a decision could not even
 # make one call at the default max_tokens (16,000) doubled for a fallback.
 MIN_TOKENS_TO_START = 32_000
+# #304: how long the main thread may go without stamping its progress in each kind of step,
+# before the watchdog reports it hung. Generous: a slow step must never page; a hang never
+# ends. pipeline.watchdog.PROGRESS_MAX_S caps what it accepts (a test keeps them in step).
+PROGRESS_MARGIN_S = 120  # beyond a wait's HEARTBEAT_S, and after "entries stopped"
+START_WITHIN_S = 10 * 60  # starting the day: the journal and the start-of-day broker reads
+SCAN_WITHIN_S = 15 * 60  # a scan: up to MAX_UNIVERSE listing and SEC lookups, 10 s timeouts
+DECISION_MARGIN_S = 20 * 60  # beyond max_plan_age_s: the analysts', debate's, Trader's calls
+WATCH_WITHIN_S = 10 * 60  # one round of watching until flat (a flat-by pass waits for fills)
 
 
 class BrokerNotAllowed(RuntimeError):
@@ -198,6 +210,9 @@ class Day:
     broker: Any | None = None
     write: Callable[[str], None] = print
     phase: str = "starting"
+    # #304: (when the main thread last stamped its progress, how long its current step may
+    # take). One tuple, so the heartbeat thread never reads half of an update.
+    progress: tuple[datetime, float] | None = None
     pulse_s: float | None = None  # the background heartbeat's period (None: HEARTBEAT_S)
     listings: dict[str, dict] = field(default_factory=dict)
     reporting: dict[str, dict] = field(default_factory=dict)
@@ -279,10 +294,15 @@ class Day:
         self.write(f"\aALERT: {message}")
         self.notify_alert(message)
 
-    def beat(self, phase: str | None = None) -> None:
-        """Rewrite the heartbeat file (best effort)."""
+    def beat(self, phase: str | None = None, *, within_s: float | None = None) -> None:
+        """Rewrite the heartbeat file (best effort). Only the main thread passes `within_s`:
+        its progress stamp (#304), now, and how long the step it is in may take. The heartbeat
+        and reconciler threads never pass it, so they never make a hung main thread look
+        alive."""
         if phase:
             self.phase = phase
+        if within_s is not None:
+            self.progress = (self.clock(), float(within_s))
         counts: dict[str, Any] = {}
         if self.budget is not None:
             try:
@@ -302,6 +322,10 @@ class Day:
             running = getattr(self, "pass_started_at", None)
             body["reconcile_pass_started_at"] = (running.astimezone(NY).isoformat()
                                                  if running else None)
+        progress = self.progress
+        if progress is not None:  # #304: the main thread's last step (pipeline.watchdog)
+            body["progress_at"] = progress[0].astimezone(NY).isoformat()
+            body["progress_within_s"] = progress[1]
         try:
             self.state_dir.mkdir(parents=True, exist_ok=True)
             atomic_write_text(self.heartbeat_path, json.dumps(body, sort_keys=True))  # #213
@@ -309,14 +333,16 @@ class Day:
             pass  # best effort: the next beat follows; no temp file is left behind
 
     def wait_until(self, when: datetime, phase: str) -> None:
-        """Sleep until `when`, rewriting the heartbeat at least every HEARTBEAT_S."""
-        self.beat(phase)
+        """Sleep until `when`, rewriting the heartbeat (and the main thread's progress) at
+        least every HEARTBEAT_S: a long wait is never a hung one."""
+        within = HEARTBEAT_S + PROGRESS_MARGIN_S
+        self.beat(phase, within_s=within)
         while True:
             left = (when - self.clock()).total_seconds()
             if left <= 0:
                 return
             self.sleep(min(left, HEARTBEAT_S))
-            self.beat()
+            self.beat(within_s=within)
 
 
 # ------------------------------------------------------------------------------------------
@@ -423,7 +449,7 @@ def decide_one(day: Day, symbol: str, limits: Any) -> str | None:
     def count_it() -> None:
         budget.start_decision(symbol)  # CapReached: no billed call is made
         due["at"] = day.clock() + age
-        day.beat(f"deciding {symbol}")
+        day.beat(f"deciding {symbol}", within_s=limits.max_plan_age_s + DECISION_MARGIN_S)
 
     day.write(f"\n=== decision: {symbol} at {start.astimezone(NY):%H:%M:%S} ET ===")
     try:
@@ -963,6 +989,7 @@ def _locked_day(day: Day, limits: Any, now: datetime, today: date) -> int:
             f"the run_day_start entry could not be journaled: {exc}"))
         return REFUSED
     day.started_day = today
+    day.beat("started", within_s=START_WITHIN_S)  # #304: progress stamped before the pulse
     pulse = _Pulse(day)
     pulse.start()
     if day.broker is not None:  # the thread starts after the held check (_the_day)
@@ -1007,7 +1034,7 @@ class _Pulse(threading.Thread):
 
 
 def _the_day(day: Day, limits: Any, now: datetime, today: date, budget: DailyBudget) -> int:
-    day.beat("started")
+    day.beat("started", within_s=START_WITHIN_S)
     try:
         hours = session_hours(today)
     except CalendarError as exc:
@@ -1049,7 +1076,7 @@ def _the_day(day: Day, limits: Any, now: datetime, today: date, budget: DailyBud
     if day.clock() < scan_at:
         day.wait_until(scan_at, "waiting for the scan")
     if day.clock() < end_at:
-        day.beat("scan")
+        day.beat("scan", within_s=SCAN_WITHIN_S)
         scan_universe(day, limits)  # #131: 09:40, trades and quotes fresh
     cycle = at(entry_start)
     step = timedelta(minutes=day.config.cycle_minutes)
@@ -1062,11 +1089,11 @@ def _the_day(day: Day, limits: Any, now: datetime, today: date, budget: DailyBud
         if stop:
             return _end(day, today, stop)
         if not entries_allowed(day):  # STOP or trading_enabled false: no tokens spent
-            day.beat("entries stopped")
+            day.beat("entries stopped", within_s=PROGRESS_MARGIN_S)
             while cycle <= day.clock():
                 cycle += step
             continue
-        day.beat("cycle scan")
+        day.beat("cycle scan", within_s=SCAN_WITHIN_S)
         picked = [c["symbol"] for c in scan_universe(day, limits)["candidates"]
                   if c["symbol"] not in day.skipped
                   and not budget.decided(c["symbol"])][:day.config.candidates_per_cycle]
@@ -1138,7 +1165,7 @@ def watch_until_flat(day: Day, today: date) -> None:
         hours = None
     close_at = datetime.combine(today, hours[1], tzinfo=NY) if hours else None
     warned = False
-    day.beat("watching until flat")
+    day.beat("watching until flat", within_s=WATCH_WITHIN_S)
     while True:
         try:
             left = still_open(day.reconcile_broker or day.broker)
@@ -1164,12 +1191,13 @@ def watch_until_flat(day: Day, today: date) -> None:
                 reconcile_pass(day)
             day.sleep(max(1.0, min(float(RECONCILE_POLL_S),
                                    (close_at - day.clock()).total_seconds())))
-            day.beat()
+            day.beat(within_s=WATCH_WITHIN_S)
         except Exception as exc:  # noqa: BLE001 - the watch never ends the day early
             day.alert(f"watching until flat: {type(exc).__name__}: {exc}")
             if close_at is None or day.clock() >= close_at:
                 break  # never past the close, whatever keeps failing
             day.sleep(float(RECONCILE_POLL_S))
+            day.beat(within_s=WATCH_WITHIN_S)
     close_out(day)
 
 

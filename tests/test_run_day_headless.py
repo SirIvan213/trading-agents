@@ -178,11 +178,11 @@ def test_a_stop_after_the_day_ended_writes_one_day_end(tmp_path, monkeypatch):
     real = rd.Day.beat
     interrupted = []
 
-    def beat(self, phase=None):
+    def beat(self, phase=None, **kw):
         if phase == "ended" and not interrupted:  # the stop lands on _end's last beat
             interrupted.append(1)
             raise KeyboardInterrupt
-        return real(self, phase)
+        return real(self, phase, **kw)
 
     monkeypatch.setattr(rd.Day, "beat", beat)
     assert rd.run_day(day, limits=LIMITS) == rd.STOPPED
