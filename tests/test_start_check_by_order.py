@@ -264,9 +264,10 @@ def test_a_short_position_in_a_symbol_traded_today_holds(tmp_path, monkeypatch):
     assert [b["key"] for b in blocks(day.journal)] == ["start-of-day:SPY"]
 
 
-def test_a_reply_the_check_cannot_read_holds_the_day(tmp_path, monkeypatch):
-    """A broker object answering something unexpected (a missing key, a bad number) is a
-    failed check: held and alerted, never an unexplained crash."""
+def test_a_position_the_check_cannot_read_is_blocked_and_holds_the_day(tmp_path,
+                                                                      monkeypatch):
+    """#322: a position with a bad number is unexplained: blocked and alerted, the day held,
+    never an unexplained crash and never a check that leaves no block."""
     sim, faulty, day, clock, dec, out = paper_day(tmp_path, monkeypatch, start=RESTART)
     today_trade(sim, day)
     monkeypatch.setattr(day.broker, "list_positions", lambda: [
@@ -274,8 +275,21 @@ def test_a_reply_the_check_cannot_read_holds_the_day(tmp_path, monkeypatch):
     before = snapshot(sim)
     assert rd.run_day(day, limits=LIMITS) == rd.HELD
     assert_held_untouched(sim, day, dec, before)
-    assert any("start-of-day broker check failed (InvalidOperation" in m
+    assert [b["key"] for b in blocks(day.journal)] == ["start-of-day:SPY"]
+    assert any("a position that cannot be read (symbol SPY, side 'long', qty 'lots')" in m
                for m in alerts(day))
+
+
+def test_a_reply_the_check_cannot_read_holds_the_day(tmp_path, monkeypatch):
+    """A broker object answering something unexpected (not a list of positions) is a failed
+    check: held and alerted, never an unexplained crash."""
+    sim, faulty, day, clock, dec, out = paper_day(tmp_path, monkeypatch, start=RESTART)
+    today_trade(sim, day)
+    monkeypatch.setattr(day.broker, "list_positions", lambda: None)
+    before = snapshot(sim)
+    assert rd.run_day(day, limits=LIMITS) == rd.HELD
+    assert_held_untouched(sim, day, dec, before)
+    assert any("start-of-day broker check failed (TypeError" in m for m in alerts(day))
 
 
 def test_a_lookup_that_fails_holds_the_day(tmp_path, monkeypatch):
@@ -478,12 +492,12 @@ def test_a_second_judgement_that_raises_holds_and_keeps_the_first_blocks(tmp_pat
 
     def odd_second():
         k["n"] += 1
-        return real() if k["n"] == 1 else [{"symbol": "SPY", "side": "long", "qty": "lots"}]
+        return real() if k["n"] == 1 else None  # not a list: the judgement raises
 
     monkeypatch.setattr(day.broker, "list_positions", odd_second)
     assert check(day) is None
     assert [b["key"] for b in blocks(day.journal)] == ["start-of-day:SPY"]
-    assert any("start-of-day broker check failed (InvalidOperation" in m for m in alerts(day))
+    assert any("start-of-day broker check failed (TypeError" in m for m in alerts(day))
 
 
 def test_an_unexpected_error_in_the_second_read_keeps_the_first_blocks(tmp_path, monkeypatch):
