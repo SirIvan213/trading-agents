@@ -152,6 +152,63 @@ def test_only_the_main_thread_stamps_progress(tmp_path, monkeypatch):
     assert assess(clock(), body).key == "hung"
 
 
+@pytest.mark.parametrize("bad", ["soon", "1500", float("nan"), float("inf"), 0, -5, True,
+                                 10 ** 400])
+def test_a_bound_that_cannot_be_stamped_keeps_the_last_stamp_and_the_heartbeat(
+        tmp_path, monkeypatch, bad):
+    """A stamp that cannot be set never stops a heartbeat: the file is rewritten, and the last
+    good stamp stays and ages, so a main thread that cannot stamp is still reported."""
+    day, clock, _dec, _out = make_day(tmp_path, monkeypatch, start=TUE)
+    day.beat("deciding SA", within_s=1500)
+    clock.advance(1600)
+    day.beat("deciding SB", within_s=bad)
+    body = wd.read_heartbeat(day.heartbeat_path)
+    assert body["at"] == clock().isoformat() and body["phase"] == "deciding SB"
+    assert body["progress_at"] == TUE.isoformat() and body["progress_within_s"] == 1500
+    assert assess(clock(), body).key == "hung"
+
+
+def test_a_clock_that_fails_while_stamping_never_stops_the_heartbeat(tmp_path, monkeypatch):
+    day, clock, _dec, _out = make_day(tmp_path, monkeypatch, start=TUE)
+    day.beat("deciding SA", within_s=1500)
+    clock.advance(60)
+    calls = {"n": 0}
+    real = day.clock
+
+    def flaky():
+        calls["n"] += 1
+        if calls["n"] == 1:  # the stamp's own read of the clock
+            raise OSError("clock")
+        return real()
+
+    day.clock = flaky
+    day.beat("deciding SB", within_s=1500)
+    assert calls["n"] == 2  # the stamp's read failed, the heartbeat's own read did not
+    body = wd.read_heartbeat(day.heartbeat_path)
+    assert body["at"] == clock().isoformat() and body["progress_at"] == TUE.isoformat()
+
+
+@pytest.mark.parametrize("stored", [("not a time", 1500.0), (TUE, "x"), (TUE,), 42,
+                                    (TUE, float("nan")), (TUE, "1500"), (TUE, True)])
+def test_a_corrupt_stored_stamp_is_left_out_never_the_heartbeat(tmp_path, monkeypatch, stored):
+    day, clock, _dec, _out = make_day(tmp_path, monkeypatch, start=TUE)
+    day.progress = stored
+    day.beat("deciding SA")
+    body = wd.read_heartbeat(day.heartbeat_path)
+    assert body["at"] == clock().isoformat() and body["phase"] == "deciding SA"
+    assert "progress_at" not in body and "progress_within_s" not in body
+
+
+def test_a_day_without_a_progress_field_still_beats(tmp_path):
+    """Day.beat on an object with no `progress` attribute at all (a pre-#304 shape, as the UI's
+    own fixture once was) writes the heartbeat without a stamp."""
+    fake = SimpleNamespace(phase="starting", budget=None, clock=lambda: TUE,
+                           state_dir=tmp_path, heartbeat_path=tmp_path / "hb.json")
+    rd.Day.beat(fake, "deciding SA")
+    body = wd.read_heartbeat(tmp_path / "hb.json")
+    assert body["phase"] == "deciding SA" and "progress_at" not in body
+
+
 def test_a_reconcile_pass_never_stamps_progress(tmp_path, monkeypatch):
     """The reconciler thread's pass rewrites the heartbeat (its start and end) but never the
     main thread's progress."""
