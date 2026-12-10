@@ -170,9 +170,15 @@ MIN_TOKENS_TO_START = 32_000
 # ends. pipeline.watchdog.PROGRESS_MAX_S caps what it accepts (a test keeps them in step).
 PROGRESS_MARGIN_S = 120  # beyond a wait's HEARTBEAT_S, and after "entries stopped"
 START_WITHIN_S = 10 * 60  # starting the day: the journal and the start-of-day broker reads
-SCAN_WITHIN_S = 15 * 60  # a scan: up to MAX_UNIVERSE listing and SEC lookups, 10 s timeouts
-DECISION_MARGIN_S = 20 * 60  # beyond max_plan_age_s: the analysts', debate's, Trader's calls
-WATCH_WITHIN_S = 10 * 60  # one round of watching until flat (a flat-by pass waits for fills)
+# a scan: SCAN_BASE_S, and SCAN_PER_SYMBOL_S for each symbol of the universe (the first scan
+# looks up each symbol's listing and SEC filings; 10 s timeouts)
+SCAN_BASE_S = 5 * 60
+SCAN_PER_SYMBOL_S = 5
+# beyond max_plan_age_s: the debate's and the Trader's calls are not capped by the plan age
+DECISION_MARGIN_S = 30 * 60
+# one round of watching until flat: its broker reads, a pass of its own that may wait for the
+# thread's flat-by pass to finish (each up to flatten.PASS_RUNNING_S), and a poll's sleep
+WATCH_WITHIN_S = 15 * 60
 
 
 class BrokerNotAllowed(RuntimeError):
@@ -348,6 +354,11 @@ class Day:
 # ------------------------------------------------------------------------------------------
 # Scan and decisions
 # ------------------------------------------------------------------------------------------
+
+def scan_within_s(day: Day) -> float:
+    """#304: how long a scan of the day's universe may take (the watchdog's bound)."""
+    return SCAN_BASE_S + SCAN_PER_SYMBOL_S * len(day.config.universe)
+
 
 def scan_universe(day: Day, limits: Any) -> dict:
     """run_scan over the universe at clock(), with the listing (#168) and quarterly-reporting
@@ -1076,7 +1087,7 @@ def _the_day(day: Day, limits: Any, now: datetime, today: date, budget: DailyBud
     if day.clock() < scan_at:
         day.wait_until(scan_at, "waiting for the scan")
     if day.clock() < end_at:
-        day.beat("scan", within_s=SCAN_WITHIN_S)
+        day.beat("scan", within_s=scan_within_s(day))
         scan_universe(day, limits)  # #131: 09:40, trades and quotes fresh
     cycle = at(entry_start)
     step = timedelta(minutes=day.config.cycle_minutes)
@@ -1093,7 +1104,7 @@ def _the_day(day: Day, limits: Any, now: datetime, today: date, budget: DailyBud
             while cycle <= day.clock():
                 cycle += step
             continue
-        day.beat("cycle scan", within_s=SCAN_WITHIN_S)
+        day.beat("cycle scan", within_s=scan_within_s(day))
         picked = [c["symbol"] for c in scan_universe(day, limits)["candidates"]
                   if c["symbol"] not in day.skipped
                   and not budget.decided(c["symbol"])][:day.config.candidates_per_cycle]

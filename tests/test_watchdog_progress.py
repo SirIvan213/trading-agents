@@ -56,7 +56,7 @@ def test_no_usable_stamp_gets_no_hung_check(extra):
     assert assess(TUE, hb(TUE - timedelta(seconds=10), **extra)) is None
 
 
-@pytest.mark.parametrize("within", [10 ** 9, float("inf")])
+@pytest.mark.parametrize("within", [10 ** 9, float("inf"), 10 ** 400])  # 10**400: no float
 def test_a_huge_bound_is_capped_at_an_hour(within):
     fresh = TUE - timedelta(seconds=10)
     assert assess(TUE, stamped(fresh, TUE - timedelta(seconds=wd.PROGRESS_MAX_S),
@@ -86,7 +86,9 @@ def test_a_pass_under_way_never_hides_a_hung_main_thread():
     busy = stamped(fresh, TUE - timedelta(seconds=700), 600,
                    reconciled_at=(TUE - timedelta(seconds=200)).isoformat(),
                    reconcile_pass_started_at=(TUE - timedelta(seconds=60)).isoformat())
-    assert assess(TUE, busy).key == "hung"
+    f = assess(TUE, busy)
+    assert f.key == "hung"
+    assert "reconciler is current" not in f.message.body  # its last pass is 200 s old
 
 
 def test_hung_is_quiet_outside_the_window_and_once_ended():
@@ -114,15 +116,23 @@ def test_a_hung_main_thread_alerts_then_its_recovery_says_so(tmp_path):
 # ======================= the bounds =======================
 
 def test_the_cap_is_above_every_bound_run_day_writes():
+    from pipeline.budget import MAX_UNIVERSE
     longest_plan_age = 900  # tools.config: max_plan_age_s is an integer from 1 to 900
     assert wd.PROGRESS_MAX_S >= longest_plan_age + rd.DECISION_MARGIN_S
-    for bound in (rd.START_WITHIN_S, rd.SCAN_WITHIN_S, rd.WATCH_WITHIN_S,
+    largest_scan = rd.SCAN_BASE_S + rd.SCAN_PER_SYMBOL_S * MAX_UNIVERSE
+    for bound in (rd.START_WITHIN_S, largest_scan, rd.WATCH_WITHIN_S,
                   rd.HEARTBEAT_S + rd.PROGRESS_MARGIN_S, rd.PROGRESS_MARGIN_S):
         assert 0 < bound <= wd.PROGRESS_MAX_S
     # a wait stamps at every heartbeat: its bound leaves room for a late one
     assert rd.HEARTBEAT_S + rd.PROGRESS_MARGIN_S >= 2 * rd.HEARTBEAT_S
-    # a watching-until-flat round can wait on a flat-by pass (up to PASS_RUNNING_S)
-    assert rd.WATCH_WITHIN_S >= 2 * wd.PASS_RUNNING_S
+    # a watching-until-flat round: its own pass may wait on the thread's flat-by pass, each
+    # up to PASS_RUNNING_S, then a poll's sleep, with room for its broker reads
+    assert rd.WATCH_WITHIN_S >= 2 * wd.PASS_RUNNING_S + rd.RECONCILE_POLL_S + 60
+
+
+def test_the_scan_bound_grows_with_the_universe(tmp_path, monkeypatch):
+    day, _clock, _dec, _out = make_day(tmp_path, monkeypatch, universe=["SA", "SB"])
+    assert rd.scan_within_s(day) == rd.SCAN_BASE_S + 2 * rd.SCAN_PER_SYMBOL_S
 
 
 # ======================= the real run_day =======================
@@ -140,6 +150,48 @@ def test_only_the_main_thread_stamps_progress(tmp_path, monkeypatch):
     assert body["progress_at"] == first["progress_at"] == TUE.isoformat()
     assert body["progress_within_s"] == 1500
     assert assess(clock(), body).key == "hung"
+
+
+def test_a_reconcile_pass_never_stamps_progress(tmp_path, monkeypatch):
+    """The reconciler thread's pass rewrites the heartbeat (its start and end) but never the
+    main thread's progress."""
+    day, clock, _dec, _out = make_day(tmp_path, monkeypatch, start=TUE)
+    day.beat("deciding SA", within_s=1500)
+    clock.advance(1600)
+    day.reconciler = SimpleNamespace(pass_once=lambda final=False: {"complete": True})
+    assert rd.reconcile_pass(day)
+    body = wd.read_heartbeat(day.heartbeat_path)
+    assert body["reconciled_at"] == clock().isoformat()
+    assert body["progress_at"] == TUE.isoformat()
+    f = assess(clock(), body)
+    assert f.key == "hung" and "reconciler is current" in f.message.body
+
+
+def test_watching_until_flat_stamps_progress_when_its_reads_fail(tmp_path, monkeypatch):
+    """A round that raises (the broker cannot be read) still stamps after its sleep, so a
+    failing watch is never reported as a hung one."""
+    day, clock, _dec, _out = make_day(tmp_path, monkeypatch,
+                                      start=TUE.replace(hour=15, minute=59, second=10))
+    day.reconcile_thread = SimpleNamespace(is_alive=lambda: True, stop=lambda: None)
+
+    def unreadable(broker):
+        raise RuntimeError("broker down")
+
+    monkeypatch.setattr(rd, "still_open", unreadable)
+    stamps: list[tuple[datetime, float]] = []
+    real = rd.Day.beat
+
+    def spy(self, phase=None, **kw):
+        real(self, phase, **kw)
+        if "within_s" in kw:
+            stamps.append((self.clock(), kw["within_s"]))
+
+    monkeypatch.setattr(rd.Day, "beat", spy)
+    rd.watch_until_flat(day, TUE.date())
+    assert len(stamps) >= 3  # the start, then after each failed round's sleep
+    assert all(w == rd.WATCH_WITHIN_S for _t, w in stamps)
+    assert all((b - a).total_seconds() <= rd.WATCH_WITHIN_S
+               for (a, _), (b, _) in zip(stamps, stamps[1:], strict=False))
 
 
 class Hangs(Decisions):

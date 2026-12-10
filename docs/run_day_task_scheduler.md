@@ -258,10 +258,11 @@ run. From the scan time to the close of a session day, it sends an urgent notifi
   heartbeat is fresh, but the main thread has not moved for longer than its current step
   may take. run_day writes that bound with each step: a wait about 2.5 minutes (it moves
   every 30 seconds, so a wait between cycles never alerts), the start of the day 10 minutes,
-  a scan 15 minutes, a decision `max_plan_age_s` plus 20 minutes, a round of watching until
-  flat 10 minutes. The watchdog never accepts more than an hour. With a broker the
-  reconciler still follows fills and closes and flattens at the flat-by; stop and restart
-  run_day only after checking the account.
+  a scan 5 minutes plus 5 seconds per symbol of the universe, a decision `max_plan_age_s`
+  plus 30 minutes, a round of watching until flat 15 minutes, and 2 minutes after new
+  entries stop. The watchdog never accepts more than an hour. When the message says the
+  reconciler is current, it still follows fills and closes and flattens at the flat-by;
+  stop and restart run_day only after checking the account.
 
 It stays quiet outside that window, on a holiday, and once run_day's day has ended. It sends
 a problem again at most every 15 minutes (it remembers in `journal/state/watchdog.json`).

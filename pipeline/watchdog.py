@@ -228,12 +228,14 @@ def _hung(now: datetime, hb: Mapping[str, Any], check: str) -> Finding | None:
     if since is None or isinstance(within, bool) or not isinstance(within, (int, float)) \
             or not within > 0:  # NaN is not > 0
         return None
-    bound = min(float(within), PROGRESS_MAX_S)
+    bound = min(within, PROGRESS_MAX_S)  # never float(): a huge int would overflow
     if (now - since).total_seconds() <= bound:
         return None
     step = str(hb.get("phase"))[:60]
+    last = _when(hb.get("reconciled_at"))
     watching = (" Its reconciler is current: it still follows fills and closes and flattens "
-                "at the flat-by." if "reconciled_at" in hb else "")
+                "at the flat-by." if last is not None
+                and (now - last).total_seconds() <= RECONCILE_STALE_S else "")
     return _urgent("hung", "run_day's main thread looks hung",
                    f"run_day is running (its heartbeat is fresh) but its main thread has made "
                    f"no progress for {_age(now, since)} in the step \"{step}\" (allowed: "
