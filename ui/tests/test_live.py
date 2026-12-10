@@ -288,9 +288,11 @@ def test_a_real_budget_and_heartbeat_read_as_valid(paths):
     b.settle_tokens(b.reserve_tokens(5000), 4200)
     b.count_request("av")
     fake = types.SimpleNamespace(phase="starting", budget=b, clock=lambda: LIVE_NOW,
-                                 state_dir=paths.state_dir,
+                                 state_dir=paths.state_dir, progress=None,
                                  heartbeat_path=paths.state_dir / "run_day.heartbeat.json")
-    Day.beat(fake, "deciding AMD")
+    Day.beat(fake, "deciding AMD", within_s=1500)  # with the main thread's progress (#304)
+    written = json.loads((paths.state_dir / "run_day.heartbeat.json").read_text("utf-8"))
+    assert written["progress_within_s"] == 1500 and written["progress_at"]
     body = client(paths, LIVE_NOW).get("/api/live").json()
     assert body["status"]["kind"] == "normal", body["status"]
     assert body["problems"] == []

@@ -85,6 +85,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import math
 import os
 import signal
 import sys
@@ -310,7 +311,11 @@ class Day:
         if phase:
             self.phase = phase
         if within_s is not None:
-            self.progress = (self.clock(), float(within_s))
+            try:
+                self.progress = (self.clock(), _progress_bound(within_s))
+            except Exception:  # noqa: BLE001 - never stops a heartbeat; the last stamp stays
+                pass  # and ages, so a main thread that cannot stamp is reported, not hidden.
+                # Only if the day's very first stamp fails is there none: no hung check then.
         counts: dict[str, Any] = {}
         if self.budget is not None:
             try:
@@ -330,10 +335,14 @@ class Day:
             running = getattr(self, "pass_started_at", None)
             body["reconcile_pass_started_at"] = (running.astimezone(NY).isoformat()
                                                  if running else None)
-        progress = self.progress
+        progress = getattr(self, "progress", None)
         if progress is not None:  # #304: the main thread's last step (pipeline.watchdog)
-            body["progress_at"] = progress[0].astimezone(NY).isoformat()
-            body["progress_within_s"] = progress[1]
+            try:
+                stamp = {"progress_at": progress[0].astimezone(NY).isoformat(),
+                         "progress_within_s": _progress_bound(progress[1])}
+            except Exception:  # noqa: BLE001 - a stamp beat() did not set is left out, never
+                stamp = {}  # the heartbeat (and the watchdog then makes no hung check)
+            body.update(stamp)
         try:
             self.state_dir.mkdir(parents=True, exist_ok=True)
             atomic_write_text(self.heartbeat_path, json.dumps(body, sort_keys=True))  # #213
@@ -356,6 +365,18 @@ class Day:
 # ------------------------------------------------------------------------------------------
 # Scan and decisions
 # ------------------------------------------------------------------------------------------
+
+def _progress_bound(within_s: Any) -> float:
+    """#304: a progress bound as written: an int or float, finite and above 0, seconds. Raises
+    on anything else (a bool, a string, NaN, inf, 0 or less, an int too big for a float):
+    stricter than pipeline.watchdog, which caps an inf or huge bound."""
+    if isinstance(within_s, bool) or not isinstance(within_s, (int, float)):
+        raise TypeError(f"progress bound {within_s!r} is not a number of seconds")
+    bound = float(within_s)
+    if not (math.isfinite(bound) and bound > 0):
+        raise ValueError(f"progress bound {within_s!r}")
+    return bound
+
 
 def scan_within_s(day: Day) -> float:
     """#304: how long a scan of the day's universe may take (the watchdog's bound)."""
