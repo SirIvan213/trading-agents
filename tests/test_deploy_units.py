@@ -391,6 +391,9 @@ def test_ta_status_reads_the_heartbeat_and_changes_nothing(fakes, tree):
     assert "phase: cycle scan" in r.stdout and "pid: 42" in r.stdout
     assert "STOP\nnot set" in r.stdout
     assert "python -m pipeline.flatten --check" in made  # read only
+    assert "python -m pipeline.check_anthropic" in made  # free: one model-list request
+    assert [c for c in made if c.startswith("python -m")] == [
+        "python -m pipeline.flatten --check", "python -m pipeline.check_anthropic"]
     for call in made:
         words = call.split()
         if words[0] == "systemctl":

@@ -34,7 +34,11 @@ The day (New York time, the NYSE calendar in tools/market_calendar.py):
   6. it stops making decisions when a cap is reached (or the budget cannot be trusted), and
      starts none while the STOP file (config/STOP) exists or a fresh read of the limits says
      trading_enabled is not true (#298 PR 2): one alert when entries stop, one line when
-     they resume; the reconciler and the flat-by go on;
+     they resume; the reconciler and the flat-by go on. It also stops making decisions on
+     a Claude API failure (pipeline/api_health.py): at once, with an urgent alert, when the
+     key or the account is refused (HTTP 401, 403, 402, or the spend limit); after
+     api_health.STOP_AFTER decisions in a row that failed on other API errors (a high alert
+     from api_health.WARN_AFTER in a row, at most every 15 minutes);
   7. with a broker (#248): it keeps the reconciler running until the account is flat or the
      market closes; at the flat-by (15:55 ET, 12:55 on an early close) the reconciler
      cancels today's working entries and flattens today's positions (#135). Not flat 3
@@ -101,6 +105,14 @@ from typing import Any
 from agents.orchestrator import load_checked_limits
 from journal.log import Journal, JournalError
 from journal.orders import APPROVED, SEND_UNKNOWN, SUBMITTING, OrderState
+from pipeline.api_health import (
+    MEANINGS,
+    ApiHealth,
+    ApiStreak,
+    account_alert,
+    is_account,
+    worst,
+)
 from pipeline.budget import (
     STATE_DIR,
     AlreadyDecided,
@@ -258,6 +270,16 @@ class Day:
     # passes load_checked_limits; None: only the STOP file is checked)
     limits_now: Callable[[], Any] | None = None
     entries_off: str | None = None  # why new entries are stopped now (None: allowed)
+    # Claude API health: the metered client reports each call's final failure here (the live
+    # build passes the same object to MeteredClient). An account failure, or STOP_AFTER failed
+    # decisions in a row, sets api_stopped: no new decision for the rest of the day.
+    api_health: ApiHealth = field(default_factory=ApiHealth)
+    api_streak: ApiStreak = field(default_factory=ApiStreak)
+    api_stopped: str | None = None
+
+    def __post_init__(self) -> None:
+        # the urgent alert goes out at the first refused call, from the thread that made it
+        self.api_health.on_account = self.api_account_now
 
     @property
     def feed(self) -> str | None:
@@ -289,12 +311,19 @@ class Day:
             self.notifier.post(journal_error_message(f"a {status} entry was not journaled",
                                                      exc), key=alert_key(f"journal:{status}"))
 
-    def alert(self, message: str, **fields: Any) -> None:
+    def alert(self, message: str, *, notify: bool = True, **fields: Any) -> None:
         """A console ALERT line, a journal entry and a phone notification (decision 11,
-        #207)."""
+        #207). `notify=False`: the phone already has it."""
         self.write(f"\aALERT: {message}")
-        self.notify_alert(message)
+        if notify:
+            self.notify_alert(message)
         self.note("run_day_alert", message=message, **fields)
+
+    def api_account_now(self, cls: str) -> None:
+        """The first refused Claude call of the day (any thread): the urgent phone alert at
+        once. decide_one writes the console line and the journal entry when the decision
+        ends. Never blocks or raises (Notifier.post)."""
+        self.notify_alert(account_alert(cls))
 
     def notify_alert(self, message: str) -> None:
         """The phone notification for an alert (#207): high priority, urgent for MANUAL
@@ -500,6 +529,7 @@ def decide_one(day: Day, symbol: str, limits: Any) -> str | None:
         day.beat(f"deciding {symbol}", within_s=limits.max_plan_age_s + DECISION_MARGIN_S)
 
     day.write(f"\n=== decision: {symbol} at {start.astimezone(NY):%H:%M:%S} ET ===")
+    day.api_health.begin()
     try:
         result = run_decision(symbol, data=day.data, clients=day.clients, journal=day.journal,
                               clock=day.clock, ask=ask,
@@ -519,7 +549,7 @@ def decide_one(day: Day, symbol: str, limits: Any) -> str | None:
         return f"stopped: {type(exc).__name__}"
     except Exception as exc:  # noqa: BLE001 - one decision's crash never ends the day
         day.alert(f"decision for {symbol} failed ({type(exc).__name__})", symbol=symbol)
-        return None
+        return api_verdict(day, symbol, None)
     if day.terminal.last_timed_out:
         day.note("run_day_approval_timeout", symbol=symbol, run_id=result.ledger_run_id)
     if getattr(result, "record_error", None):
@@ -533,6 +563,62 @@ def decide_one(day: Day, symbol: str, limits: Any) -> str | None:
         day.write(f"{symbol}: {outcome.status}" + (f" ({outcome.reason})"
                                                    if outcome.reason else ""))
         _notify_answer(day, symbol, result, approver)
+    return api_verdict(day, symbol, result)
+
+
+def api_stop(day: Day) -> str | None:
+    """Why no new decision may start on Claude API grounds, or None: the day's stop, or an
+    account failure seen since (a late call of an abandoned analyst, say)."""
+    if day.api_stopped is None and is_account(day.api_health.account_failure):
+        day.api_stopped = _api_stop_reason(day.api_health.account_failure)
+        day.alert(account_alert(day.api_health.account_failure), notify=False,
+                  failure_class=day.api_health.account_failure)
+    return day.api_stopped
+
+
+def _api_stop_reason(cls: str | None) -> str:
+    return f"no new decisions: Claude API {cls} failure"
+
+
+def api_verdict(day: Day, symbol: str, result: Any) -> str | None:
+    """After a decision: was it a failed decision (an API failure, and no model decision
+    from the Trader)? Journals it as run_day_api_failure, keeps the streak, and returns why
+    the day stops making decisions, or None. Never touches the decision's outcome."""
+    classes = day.api_health.end()
+    account = day.api_health.account_failure
+    trader = getattr(result, "trader", None)
+    decided = trader is not None and getattr(trader, "ok", False) is True
+    failed = bool(classes) and not decided
+    if failed:
+        cls = worst(classes)
+        day.note("run_day_api_failure", symbol=symbol,
+                 run_id=getattr(result, "ledger_run_id", None), failure_class=cls,
+                 classes=sorted(set(classes)), in_a_row=day.api_streak.count + 1)
+        day.write(f"{symbol}: failed on the Claude API ({cls}: {MEANINGS.get(cls, cls)})")
+    if is_account(account):
+        if day.api_stopped is None:
+            day.api_stopped = _api_stop_reason(account)
+            day.alert(account_alert(account), notify=False, symbol=symbol,
+                      failure_class=account)
+        return day.api_stopped
+    if not failed:
+        if result is not None:  # a decision that ran without an API failure
+            day.api_streak.succeeded()
+        return None
+    warn, stop = day.api_streak.failed(day.clock())
+    n, cls = day.api_streak.count, worst(classes)
+    what = f"{MEANINGS.get(cls, cls)}, {cls}"
+    if stop:
+        day.api_stopped = f"no new decisions: {n} decisions in a row failed on the Claude API"
+        day.alert(f"Claude API: {n} decisions in a row failed on API errors (the last: {what})."
+                  " No new decisions today. The reconciler and the flat-by keep running. "
+                  "Check status.anthropic.com, and python -m pipeline.check_anthropic",
+                  symbol=symbol, failure_class=cls, in_a_row=n)
+        return day.api_stopped
+    if warn:
+        day.alert(f"Claude API: {n} decisions in a row failed on API errors (the last: {what})."
+                  f" At {day.api_streak.stop_after} in a row, no new decisions today",
+                  symbol=symbol, failure_class=cls, in_a_row=n)
     return None
 
 
@@ -1225,7 +1311,7 @@ def _the_day(day: Day, limits: Any, now: datetime, today: date, budget: DailyBud
             day.wait_until(cycle, "waiting for the next cycle")
         if day.clock() >= end_at:
             break
-        stop = _stop_reason(budget)
+        stop = _stop_reason(budget) or api_stop(day)
         if stop:
             return _end(day, today, stop)
         if not entries_allowed(day):  # STOP or trading_enabled false: no tokens spent
@@ -1248,7 +1334,7 @@ def _the_day(day: Day, limits: Any, now: datetime, today: date, budget: DailyBud
                     break  # the next cycle tries again; the thread keeps watching
             if not entries_allowed(day):
                 break
-            stop = _stop_reason(budget) or decide_one(day, sym, limits)
+            stop = _stop_reason(budget) or api_stop(day) or decide_one(day, sym, limits)
             if stop:
                 return _end(day, today, stop)
         while cycle <= day.clock():  # the next cycle after a long decision
@@ -1450,7 +1536,8 @@ def _build_live(config: RunDayConfig, *, clock: Callable[[], datetime], send: bo
     feed = load_checked_limits().market_data_feed
     budget = DailyBudget(config.caps, today, STATE_DIR)
     from agents.llm import make_client
-    client = MeteredClient(make_client(max_retries=0), budget)
+    health = ApiHealth()  # the day's (Day.__post_init__ attaches the urgent alert)
+    client = MeteredClient(make_client(max_retries=0), budget, health=health)
     broker = reconcile_broker = None
     if send:  # main refuses --send unless broker_allowed()
         from tools.broker import AlpacaPaperBroker
@@ -1465,7 +1552,7 @@ def _build_live(config: RunDayConfig, *, clock: Callable[[], datetime], send: bo
                journal=Journal(), clock=clock, sleep=time.sleep, terminal=WatchedTerminal(),
                state_dir=STATE_DIR, broker=broker, budget=budget,
                reconcile_broker=reconcile_broker, notifier=notifier, console=has_console(),
-               limits_now=load_checked_limits)
+               limits_now=load_checked_limits, api_health=health)
 
 
 def cli(argv: list[str] | None = None, *, log_dir: Path | None = None) -> int:

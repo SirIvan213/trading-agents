@@ -234,6 +234,7 @@ paper" in the Windows guide).
 ```bash
 cd ~/trading-agents
 .venv/bin/python -m pipeline.notify --test       # a test message reaches the phone
+.venv/bin/python -m pipeline.check_anthropic     # "Claude API key: accepted" (free: lists models)
 .venv/bin/python -m pipeline.flatten --check     # today's flat-by; sees the paper account
 .venv/bin/python -m pipeline.reconcile --check   # sees the account, would do nothing
 .venv/bin/python -m journal.resolve              # no open blocks
@@ -351,7 +352,7 @@ All in `~/bin`, over SSH from the phone. The Alpaca paper dashboard stays the la
 
 | Command | What it does |
 |---|---|
-| `ta-status` | Read only: run_day's heartbeat (age and phase), whether STOP is set, the units, failed units, the timers, and `pipeline.flatten --check`. |
+| `ta-status` | Read only: run_day's heartbeat (age and phase), whether STOP is set, the units, failed units, the timers, `pipeline.flatten --check`, and `pipeline.check_anthropic` (one free request: is the Claude API key accepted). |
 | `ta-stop` | Creates `config/STOP`: **no new entries** from the next ticket on, today and every later day until `ta-resume`. run_day keeps reconciling and still flattens at the flat-by. |
 | `ta-resume` | Removes `config/STOP`. A running run_day resumes entries at its next cycle; it does not start run_day. |
 | `ta-flatten-now` | Asks first (`--yes` skips the question). Then `ta-stop`, then stops run_day (a last reconcile pass), then `pipeline.flatten --now`, and says what the result means: 0 flat, 1 not flat (dashboard), 4 run_day still watching, 5 market closed (dashboard). run_day stays stopped for the day; STOP stays set until `ta-resume`. |
@@ -377,6 +378,14 @@ The UI's Live page shows the same.
   running (4), or the day is held (5). A stop you or the 16:25 deadline asked for that took
   longer than 120 s also sends it; that is not a failure. You get this on top of run_day's
   own alert. Look with `ta-status` and `journalctl --user -u ta-run-day.service --since today`.
+- **The Claude API** (run_day's own alerts): an **urgent** "MANUAL ACTION NEEDED" at the first
+  Claude call refused for the key or the account (HTTP 401 invalid key, 403 no permission, 402
+  out of credit, or the spend limit). run_day then starts no new decision that day; the
+  reconciler and the flat-by keep running. Fix `ANTHROPIC_API_KEY` in `.env` (or the account in
+  the Console) and confirm with `.venv/bin/python -m pipeline.check_anthropic` (free). Other
+  API errors (timeouts, 5xx, overloaded): a high alert when 2 decisions in a row fail that way
+  (at most every 15 minutes), and no new decision that day after 3 in a row. The end-of-day
+  summary lists those decisions as failed, with their failure class, not as PASSes.
 - **The watchdog**: "run_day is not running", a stale heartbeat, run_day stopped, or a stale
   reconciler. It repeats at most every 15 minutes, says when it clears, and says at the close
   if it never cleared.
@@ -443,19 +452,23 @@ passed on at least one of the two days:
 
 1. **Start:** `ta-run-day.timer` started run_day at 09:25 New York (`ta-status`, and a
    `run_day_start` entry in the journal), in `auto_paper`.
-2. **Scans:** the scan at 09:40 and the cycles ran (`run_day_scan` entries in the journal).
-3. **A ticket or a clean empty day:** at least one ticket auto-approved
+2. **The Claude API key:** `ta-status` ends with `Claude API key: accepted`
+   (`pipeline.check_anthropic`, exit 0), and the day has no `run_day_api_failure` entry in the
+   journal and no "failed" decision in the phone's summary. (Dec 14 and 15 failed exactly here:
+   an invalid key, every decision a forced PASS, and no alert.)
+3. **Scans:** the scan at 09:40 and the cycles ran (`run_day_scan` entries in the journal).
+4. **A ticket or a clean empty day:** at least one ticket auto-approved
    (`approved_by: "auto_paper"`) and followed through to its fills, **or** a clean day with
    no candidate and no ALERT.
-4. **The flat-by and the summary:** after 15:55, the account is flat (`ta-status`, whose
+5. **The flat-by and the summary:** after 15:55, the account is flat (`ta-status`, whose
    `flatten --check` would do nothing, and the Alpaca paper dashboard), and the phone received
    the end-of-day summary. On a day with a position open at 15:55, the phone also received
    its close by the flat-by. There is no separate flat-by message on a day with nothing open.
-5. **ta-stop / ta-resume**, during the entry window (09:45–15:30: run_day checks STOP at each
+6. **ta-stop / ta-resume**, during the entry window (09:45–15:30: run_day checks STOP at each
    cycle and before each decision): `ta-stop`, then within one cycle (5 minutes) the phone
    says new entries are stopped and `ta-status` shows STOP set; then `ta-resume`, and within
    one cycle the phone says entries resume.
-6. **A deliberate kill** of run_day that both the watchdog and healthchecks.io report. Do it
+7. **A deliberate kill** of run_day that both the watchdog and healthchecks.io report. Do it
    **during the entry window** (11:00–14:00 is easiest), while `ta-status` shows the phase
    `waiting for the next cycle`, never `deciding ...`. Later in the day run_day may already
    have ended (once the entries end and the account is flat, it exits), and there is nothing
