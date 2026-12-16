@@ -506,7 +506,7 @@ def test_the_summary_counts_the_day(tmp_path):
                         "entry window closed")
     lines = m.body.splitlines()
     assert lines[0] == "Day 2026-11-24 ended: entry window closed."
-    assert lines[1] == "Decisions 6: BUY 5, PASS 2, skipped 1."
+    assert lines[1] == "Decisions 6: BUY 5, PASS 2, failed 0, skipped 1."
     assert lines[2] == "Trades sent 2, closed today 2, still open 0."
     assert lines[3] == "Realized P&L +8.60 (TSLA -3.80; NVDA 12.40)"
     assert lines[4] == "Tokens used 123456."
@@ -517,7 +517,7 @@ def test_the_summary_counts_the_day(tmp_path):
 def test_the_summary_of_a_quiet_day():
     m = summary_message([], {}, datetime(2026, 11, 24).date(), {}, "no session (Thanksgiving)")
     assert "Realized P&L: no trade closed today." in m.body and "Open blocks: none." in m.body
-    assert "Decisions n/a: BUY 0, PASS 0, skipped 0." in m.body and m.priority == DEFAULT
+    assert "Decisions n/a: BUY 0, PASS 0, failed 0, skipped 0." in m.body and m.priority == DEFAULT
 
 
 def test_the_summary_job_survives_an_unreadable_journal(tmp_path):

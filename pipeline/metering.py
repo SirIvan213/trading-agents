@@ -19,6 +19,10 @@ On a failure:
   - a retryable failure (no answer, or HTTP 408, 409, 429 or 5xx) is retried ONCE, here,
     through the meter: the retry reserves its own worst case (Ivan's decision on #156).
 So the day's tokens used plus reserved never pass the cap.
+With an ApiHealth (pipeline/api_health.py), each call's start and its end (a reply, or the
+final failure after its one retry) are also reported there, so run_day can tell an invalid
+key from a passing outage, and a hanging API from a PASS. The reply or the exception reaches
+the agents unchanged, and the metering is the same either way.
 
 FMP and Alpha Vantage (`metered_fetch`): count the request on disk, then make it. At the cap
 the fetch raises CapReached instead of requesting: the calendar caches turn that into a
@@ -34,6 +38,7 @@ from collections.abc import Callable
 from typing import Any
 
 from agents.runner import call_record
+from pipeline.api_health import ApiHealth
 from pipeline.budget import CapReached, DailyBudget
 
 RETRY_STATUSES = frozenset({408, 409, 429}) | frozenset(range(500, 600))
@@ -99,10 +104,12 @@ class MeteredClient:
     the surface the agents use is exposed: `beta.messages.create` and `with_options`."""
 
     def __init__(self, inner: Any, budget: DailyBudget, *,
-                 sleep: Callable[[float], None] = time.sleep) -> None:
+                 sleep: Callable[[float], None] = time.sleep,
+                 health: ApiHealth | None = None) -> None:
         self._inner = inner
         self._budget = budget
         self._sleep = sleep
+        self._health = health
         self.beta = _Beta(self, inner.beta)
 
     def with_options(self, **options: Any) -> MeteredClient:
@@ -110,7 +117,7 @@ class MeteredClient:
         always forced to 0: a retry inside the SDK would bypass the meter."""
         inner = self._inner.with_options(**{**options, "max_retries": 0}) \
             if hasattr(self._inner, "with_options") else self._inner
-        return MeteredClient(inner, self._budget, sleep=self._sleep)
+        return MeteredClient(inner, self._budget, sleep=self._sleep, health=self._health)
 
     def _once(self, messages: Any, kwargs: dict[str, Any]) -> Any:
         rid = self._budget.reserve_tokens(worst_case_tokens(kwargs))  # CapReached: no call
@@ -130,6 +137,18 @@ class MeteredClient:
         return response
 
     def _metered_create(self, messages: Any, kwargs: dict[str, Any]) -> Any:
+        if self._health is None:
+            return self._with_retry(messages, kwargs)
+        gen = self._health.call_started()  # never raises
+        try:
+            response = self._with_retry(messages, kwargs)
+        except BaseException as exc:  # CapReached too: it ends the call, as no API failure
+            self._health.call_ended(gen, exc)
+            raise
+        self._health.call_ended(gen)
+        return response
+
+    def _with_retry(self, messages: Any, kwargs: dict[str, Any]) -> Any:
         try:
             return self._once(messages, kwargs)
         except CapReached:

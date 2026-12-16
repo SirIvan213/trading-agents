@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # ta-status: read only (#298 PR 7). run_day's heartbeat (age and phase), STOP, the units, the
-# next timer runs, and python -m pipeline.flatten --check. It changes nothing.
+# next timer runs, python -m pipeline.flatten --check, and python -m pipeline.check_anthropic
+# (one free GET /v1/models: never billed, never prints the key). It changes nothing.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../.." && pwd)"
 PY="$ROOT/.venv/bin/python"
@@ -49,3 +50,7 @@ systemctl --user --no-pager list-timers --all 'ta-*'
 echo
 echo "== flat-by (pipeline.flatten --check, read only)"
 cd "$ROOT" && "$PY" -m pipeline.flatten --check
+
+echo
+echo "== Claude API key (pipeline.check_anthropic: free, never prints the key)"
+cd "$ROOT" && "$PY" -m pipeline.check_anthropic

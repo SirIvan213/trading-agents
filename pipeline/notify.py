@@ -593,14 +593,19 @@ def _signed(value: Decimal) -> str:
 def summary_message(entries: list[dict], orders: Mapping[str, OrderState], today: date,
                     counts: Mapping[str, Any], reason: str) -> Message:
     """The day's summary: decisions and tokens (the budget's counts), BUY / PASS / skip
-    counts (today's journal entries), trades, realized P&L (each closed trade's as recorded,
-    and their display-only total) and open blocks."""
+    counts (today's journal entries), the decisions that failed on the Claude API with their
+    failure class (run_day_api_failure entries: not counted as PASSes), trades, realized P&L
+    (each closed trade's as recorded, and their display-only total) and open blocks."""
     def on_day(e: dict) -> bool:
         return _ny_date(e.get("checked_at")) == today
 
+    failed = [e for e in entries if e.get("status") == "run_day_api_failure"
+              and _ny_date(e.get("at")) == today]
+    failed_runs = {e.get("run_id") for e in failed if e.get("run_id")}
     buys = {e.get("run_id") for e in entries
             if e.get("status") in BUY_OUTCOMES and e.get("run_id") and on_day(e)}
-    passes = sum(1 for e in entries if e.get("status") == "pass" and on_day(e))
+    passes = sum(1 for e in entries if e.get("status") == "pass" and on_day(e)
+                 and e.get("run_id") not in failed_runs)
     skips = sum(1 for e in entries if e.get("status") == "skipped" and on_day(e))
     sent = [o for o in orders.values() if o.sent and o.approved_at.astimezone(NY).date() == today]
     closed = [o for o in orders.values() if o.status == CLOSED and o.last_at is not None
@@ -617,7 +622,10 @@ def summary_message(entries: list[dict], orders: Mapping[str, OrderState], today
     lines = [
         f"Day {today.isoformat()} ended: {reason}.",
         f"Decisions {counts.get('decisions', 'n/a')}: BUY {len(buys)}, PASS {passes}, "
-        f"skipped {skips}.",
+        f"failed {len(failed)}, skipped {skips}.",
+        *([f"Failed on the Claude API (not a PASS) {len(failed)}: " + "; ".join(
+            f"{e.get('symbol') or '?'} {e.get('failure_class') or '?'}" for e in failed[:10])
+           + ("; ..." if len(failed) > 10 else "") + "."] if failed else []),
         f"Trades sent {len(sent)}, closed today {len(closed)}, still open {len(open_)}.",
         ("Realized P&L " + (_signed(total) if known else "n/a") + " ("
          + "; ".join(pnl_parts) + ")") if closed else "Realized P&L: no trade closed today.",
@@ -628,7 +636,7 @@ def summary_message(entries: list[dict], orders: Mapping[str, OrderState], today
     ]
     if "budget" in counts:
         lines.append(f"Budget: {counts['budget']}.")
-    priority = HIGH if blocks or open_ else DEFAULT
+    priority = HIGH if blocks or open_ or failed else DEFAULT
     return Message(f"run_day summary {today.isoformat()}", "\n".join(lines), priority,
                    ("bar_chart",))
 
