@@ -385,12 +385,11 @@ The UI's Live page shows the same.
   out of credit, a spend limit, or the organization on hold). run_day then starts no new
   decision that day; the reconciler and the flat-by keep running. Fix `ANTHROPIC_API_KEY` in
   `.env` (or the account in the Console) and confirm with
-  `.venv/bin/python -m pipeline.check_anthropic` (free). Other API errors (timeouts, a hanging
-  API, 5xx, overloaded): a high alert when 2 decisions in a row fail that way (at most every 15
+  `.venv/bin/python -m pipeline.check_anthropic` (free); you may then start run_day again the
+  same day (**After a Claude API stop**, below). Other API errors (timeouts, a hanging API, 5xx,
+  overloaded): a high alert when 2 decisions in a row fail that way (at most every 15
   minutes), and no new decision that day after 3 in a row. The end-of-day summary lists those
-  decisions as failed, with their failure class, not as PASSes. Starting run_day again the
-  same day, once you have fixed the cause, counts as a start after a failure (rule 6; see
-  **After a failure** below).
+  decisions as failed, with their failure class, not as PASSes.
 - **The watchdog**: "run_day is not running", a stale heartbeat, run_day stopped, or a stale
   reconciler. It repeats at most every 15 minutes, says when it clears, and says at the close
   if it never cleared.
@@ -403,13 +402,7 @@ deadline asked for, and not another run_day already running), **starting run_day
 your call. After a refusal to start (exit 2), fix its cause first:
 `journalctl --user -u ta-run-day.service --since today` shows why it refused. After exit 4,
 another run_day is already running: find it with `ta-status` rather than starting a second.
-After a Claude API stop, fix its cause first (a new key in `.env`, restored credit or a raised
-spend limit), and confirm it with `.venv/bin/python -m pipeline.check_anthropic` (free; it
-may not see the credit balance or the spend limit). The stopped run_day keeps watching until
-the account is flat or the market closes, and only then exits: start it again once `ta-status`
-shows the phase `ended` (a start while it still runs exits 4). The symbols whose decisions failed
-count as decided today and are not tried again; the decisions they used still count toward the
-day's cap.
+After a Claude API stop, see **After a Claude API stop** below first.
 To start it again:
 
 ```bash
@@ -420,6 +413,35 @@ systemctl --user start ta-run-day.service
 Every start goes through the start-of-day check: anything at the broker that today's orders do
 not explain holds the day (exit 5, an alert, no restart). The daily caps continue where they
 were; a restart never resets them.
+
+**After a Claude API stop** (run_day stopped new decisions on a Claude API failure), rule 6
+covers starting it again by hand only once you have fixed the stop's cause:
+
+- **An account stop** (the urgent alert: an invalid key, no permission, no credit, a spend
+  limit, the organization on hold): put a new key in `.env`, restore the credit, raise the
+  spend limit or get the hold lifted. Check the key with
+  `.venv/bin/python -m pipeline.check_anthropic` (free). It may not see the credit balance or
+  the spend limit, so check those in the Console. A start with the cause still there uses one
+  more decision and one more symbol (both counted before the first Claude call), then stops
+  again at once.
+- **A stop after 3 failed decisions in a row on other API errors** (timeouts, a hanging API,
+  5xx, overloaded): covered only if you fixed something that caused it, such as the server's
+  own network. An Anthropic outage that has since passed is not a cause you fixed: a start
+  after it is a manual run, not covered by rule 6's standing approval.
+
+Then:
+
+- **Wait until it has ended.** The stopped run_day keeps watching until the account is flat or
+  the market closes, and only then exits. While the unit is still active,
+  `systemctl --user start ta-run-day.service` does nothing: no error, and no second run_day.
+  Start it once `ta-status` shows the unit `inactive` and the heartbeat phase `ended` with
+  today's time.
+- **What the new run does.** It continues the day's caps: the failed decisions count toward
+  the decision cap and their tokens toward the token cap. The symbols whose decisions failed
+  are decided for today and are not tried again. It makes new decisions only before the entry
+  end (15:30, or the early-close time), with caps left and STOP not set; otherwise it only
+  reconciles and ends. Each run sends its own end-of-day summary, so the first summary is not
+  the day's end.
 
 **A reboot in the middle of the day** (the provider's maintenance, say) stops run_day
 through its stop path (exit 6; a hard reset skips even that, with no last reconcile pass),

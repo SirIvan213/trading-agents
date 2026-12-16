@@ -140,7 +140,11 @@ as "approved, not sent".
 - Check **Allow task to be run on demand**.
 - Check **Stop the task if it runs longer than: 8 hours** (a backstop to the trigger's 7).
 - **If the task is already running, then the following rule applies: Do not start a new
-  instance.** (run_day also has its own single-instance lock.)
+  instance.** (run_day also has its own single-instance lock.) So **Run** does nothing while
+  run_day still runs. After it stops new decisions on a Claude API failure, it keeps watching
+  until the account is flat or the market closes: wait until the task is no longer Running
+  before you click **Run** (see the server guide's "After a Claude API stop", which applies
+  here too).
 
 ## While it runs
 
