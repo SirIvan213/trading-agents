@@ -23,11 +23,10 @@ only what is different on the server.
   failure: after an account failure, once you have fixed its cause, such as with a new key or
   restored credit, and after repeated other API errors that were all timeouts, 5xx,
   overloaded or a hanging API, once the outage has passed and `pipeline.check_anthropic` said
-  "accepted" just before the start; not a stop you or the
-  deadline asked for, and not another run_day already running) or after a reboot you did not
-  make, such as the provider's maintenance. Every such start goes through the
-  start-of-day broker check. Typing `python -m pipeline.run_day --scheduled` yourself is not
-  covered.
+  "accepted" just before the start; not a stop you or the deadline asked for, and not another
+  run_day already running) or after a reboot you did not make, such as the provider's
+  maintenance. Every start, scheduled or by hand, goes through the start-of-day broker check.
+  Typing `python -m pipeline.run_day --scheduled` yourself is not covered.
 
 **What runs (all times New York):**
 

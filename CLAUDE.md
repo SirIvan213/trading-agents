@@ -67,8 +67,8 @@ checks it against hard risk limits, and gets approval before anything reaches a
      credit; after repeated other API errors that were all timeouts, 5xx, overloaded
      or a hanging API, once the outage has passed, confirmed by
      `python -m pipeline.check_anthropic` saying "accepted" just before the start.
-     Every such start goes through the start-of-day broker check, with the same
-     flags, the same caps and the same machine's daily budget. Typing
+     Every start, scheduled or by hand, goes through the start-of-day broker check,
+     with the same flags, the same caps and the same machine's daily budget. Typing
      `python -m pipeline.run_day --scheduled` himself does not count. Exactly one of
      the two schedulers is enabled on any New York day.
      Each machine keeps its own daily budget, so the switch between them happens only
