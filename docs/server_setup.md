@@ -20,9 +20,11 @@ only what is different on the server.
   run_day, when systemd restarts it under its policy, or when you start the unit by hand
   (`systemctl --user start ta-run-day.service`) after a failure (a crash, a held day, a
   refusal to start you have fixed, or run_day's own stop of new decisions on a Claude API
-  failure whose cause you have fixed, such as a new key or restored credit; not a stop you or
-  the deadline asked for, and not another run_day already running) or after a reboot you did
-  not make, such as the provider's maintenance. Every such start goes through the
+  failure: after an account failure, once you have fixed its cause, such as with a new key or
+  restored credit, and after repeated other API errors, once the outage has passed and
+  `pipeline.check_anthropic` said "accepted" just before the start; not a stop you or the
+  deadline asked for, and not another run_day already running) or after a reboot you did not
+  make, such as the provider's maintenance. Every such start goes through the
   start-of-day broker check. Typing `python -m pipeline.run_day --scheduled` yourself is not
   covered.
 
@@ -388,7 +390,8 @@ The UI's Live page shows the same.
   `.venv/bin/python -m pipeline.check_anthropic` (free); after the checks in **After a Claude
   API stop** (below), you may start run_day again the same day. Other API errors (timeouts, a
   hanging API, 5xx, overloaded): a high alert when 2 decisions in a row fail that way (at most
-  every 15 minutes), and no new decision that day after 3 in a row. The end-of-day summary
+  every 15 minutes), and no new decision that day after 3 in a row; once the outage has
+  passed, **After a Claude API stop** says when you may start it again. The end-of-day summary
   lists those decisions as failed, with their failure class, not as PASSes.
 - **The watchdog**: "run_day is not running", a stale heartbeat, run_day stopped, or a stale
   reconciler. It repeats at most every 15 minutes, says when it clears, and says at the close
@@ -397,9 +400,9 @@ The UI's Live page shows the same.
   down), or a fail ping came (a unit failed, or the watchdog found a problem).
 
 **After a failure** (a crash, a held day, a refusal to start you have fixed, or run_day's own
-stop of new decisions on a Claude API failure whose cause you have fixed; not a stop you or the
-deadline asked for, and not another run_day already running), **starting run_day again** is
-your call. After a refusal to start (exit 2), fix its cause first:
+stop of new decisions on a Claude API failure, under the conditions in **After a Claude API
+stop** below; not a stop you or the deadline asked for, and not another run_day already
+running), **starting run_day again** is your call. After a refusal to start (exit 2), fix its cause first:
 `journalctl --user -u ta-run-day.service --since today` shows why it refused. After exit 4,
 another run_day is already running: find it with `ta-status` rather than starting a second.
 After a Claude API stop, see **After a Claude API stop** below first.
@@ -415,7 +418,7 @@ not explain holds the day (exit 5, an alert, no restart). The daily caps continu
 were; a restart never resets them.
 
 **After a Claude API stop** (run_day stopped new decisions on a Claude API failure), rule 6
-covers starting it again by hand only once you have fixed the stop's cause:
+covers starting it again by hand only under these conditions (#347):
 
 - **An account stop** (the urgent alert: an invalid key, no permission, no credit, a spend
   limit, the organization on hold): put a new key in `.env`, restore the credit, raise the
@@ -425,9 +428,11 @@ covers starting it again by hand only once you have fixed the stop's cause:
   more decision and one more symbol (both counted before the first Claude call), then stops
   again at the end of that decision.
 - **A stop after 3 failed decisions in a row on other API errors** (timeouts, a hanging API,
-  5xx, overloaded): covered only if you fixed something that caused it, such as the server's
-  own network. An Anthropic outage that has since passed is not a cause you fixed: a start
-  after it is a manual run, not covered by rule 6's standing approval.
+  5xx, overloaded): covered once the outage has passed, confirmed by
+  `.venv/bin/python -m pipeline.check_anthropic` saying `Claude API key: accepted` (exit 0)
+  **just before** the start (status.anthropic.com may help you judge when). Any other answer
+  (`NOT CONFIRMED`, `REFUSED`): do not start it; a start then is a manual run, not covered by
+  rule 6's standing approval.
 
 Then:
 

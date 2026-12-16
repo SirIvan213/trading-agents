@@ -4,11 +4,13 @@
 calls (Claude, FMP, Alpha Vantage) only when **this task**, the one Ivan sets up, launches it,
 with `paper: true` and all four daily caps enforced. Clicking **Run** on this task yourself
 after a failure (a crash, a held day, a refusal to start you have fixed, or run_day's own stop
-of new decisions on a Claude API failure whose cause you have fixed, such as a new key or
-restored credit; not a stop you or a deadline asked for, such as **End task** or the task's time
-limits, and not another run_day already running), or after a reboot you did not make (a power
-cut, for example), counts as the task too: it starts with the same flags, through the same
-start-of-day broker check, under the same daily caps. Typing
+of new decisions on a Claude API failure: after an account failure, once you have fixed its
+cause, such as with a new key or restored credit, and after repeated other API errors, once the
+outage has passed and `.venv\Scripts\python.exe -m pipeline.check_anthropic` said "accepted"
+just before the start; not a stop you or a deadline asked for, such as **End task** or the
+task's time limits, and not another run_day already running), or after a reboot you did not
+make (a power cut, for example), counts as the task too: it starts with the same flags, through
+the same start-of-day broker check, under the same daily caps. Typing
 `python -m pipeline.run_day --scheduled` yourself does not. A Claude Code session never creates
 or changes this task, and never starts `run_day`.
 

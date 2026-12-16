@@ -6,8 +6,10 @@
 # Started by ta-run-day.timer (Mon-Fri 09:25 New York). Ivan may also start it by hand
 # (`systemctl --user start ta-run-day.service`, rule 6) after a failure (a crash, a held day,
 # a refusal to start Ivan has fixed, or run_day's own stop of new decisions on a Claude API
-# failure whose cause Ivan has fixed; not a stop Ivan or the deadline asked for, and not
-# another run_day already running), or after a reboot he did not make. Never run two
+# failure: after an account failure once Ivan has fixed its cause, after repeated other API
+# errors once the outage has passed and `python -m pipeline.check_anthropic` said "accepted"
+# just before the start; not a stop Ivan or the deadline asked for, and not another run_day
+# already running), or after a reboot he did not make. Never run two
 # runners: the laptop's Task Scheduler tasks are disabled before this timer is enabled.
 
 [Unit]
