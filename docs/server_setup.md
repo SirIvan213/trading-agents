@@ -385,11 +385,11 @@ The UI's Live page shows the same.
   out of credit, a spend limit, or the organization on hold). run_day then starts no new
   decision that day; the reconciler and the flat-by keep running. Fix `ANTHROPIC_API_KEY` in
   `.env` (or the account in the Console) and confirm with
-  `.venv/bin/python -m pipeline.check_anthropic` (free); you may then start run_day again the
-  same day (**After a Claude API stop**, below). Other API errors (timeouts, a hanging API, 5xx,
-  overloaded): a high alert when 2 decisions in a row fail that way (at most every 15
-  minutes), and no new decision that day after 3 in a row. The end-of-day summary lists those
-  decisions as failed, with their failure class, not as PASSes.
+  `.venv/bin/python -m pipeline.check_anthropic` (free); after the checks in **After a Claude
+  API stop** (below), you may start run_day again the same day. Other API errors (timeouts, a
+  hanging API, 5xx, overloaded): a high alert when 2 decisions in a row fail that way (at most
+  every 15 minutes), and no new decision that day after 3 in a row. The end-of-day summary
+  lists those decisions as failed, with their failure class, not as PASSes.
 - **The watchdog**: "run_day is not running", a stale heartbeat, run_day stopped, or a stale
   reconciler. It repeats at most every 15 minutes, says when it clears, and says at the close
   if it never cleared.
@@ -423,7 +423,7 @@ covers starting it again by hand only once you have fixed the stop's cause:
   `.venv/bin/python -m pipeline.check_anthropic` (free). It may not see the credit balance or
   the spend limit, so check those in the Console. A start with the cause still there uses one
   more decision and one more symbol (both counted before the first Claude call), then stops
-  again at once.
+  again at the end of that decision.
 - **A stop after 3 failed decisions in a row on other API errors** (timeouts, a hanging API,
   5xx, overloaded): covered only if you fixed something that caused it, such as the server's
   own network. An Anthropic outage that has since passed is not a cause you fixed: a start
@@ -434,14 +434,15 @@ Then:
 - **Wait until it has ended.** The stopped run_day keeps watching until the account is flat or
   the market closes, and only then exits. While the unit is still active,
   `systemctl --user start ta-run-day.service` does nothing: no error, and no second run_day.
-  Start it once `ta-status` shows the unit `inactive` and the heartbeat phase `ended` with
-  today's time.
+  Start it once `ta-status` shows the unit `inactive` (or `failed`, if the start limit was
+  hit) and the heartbeat phase `ended` with today's time, with the two commands under
+  **After a failure** above (`reset-failed` clears `failed`).
 - **What the new run does.** It continues the day's caps: the failed decisions count toward
   the decision cap and their tokens toward the token cap. The symbols whose decisions failed
   are decided for today and are not tried again. It makes new decisions only before the entry
-  end (15:30, or the early-close time), with caps left and STOP not set; otherwise it only
-  reconciles and ends. Each run sends its own end-of-day summary, so the first summary is not
-  the day's end.
+  end (15:30, or the early-close time), with caps left, STOP not set and `trading_enabled`
+  true; otherwise it only reconciles and ends. Each run sends its own end-of-day summary, so
+  the first summary is not the day's end.
 
 **A reboot in the middle of the day** (the provider's maintenance, say) stops run_day
 through its stop path (exit 6; a hard reset skips even that, with no last reconcile pass),
