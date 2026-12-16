@@ -18,11 +18,15 @@ only what is different on the server.
   restarts or resets them, and no Claude Code session runs on the server.
 - **Rule 6 covers the server.** Billed calls are pre-approved when `ta-run-day.timer` starts
   run_day, when systemd restarts it under its policy, or when you start the unit by hand
-  (`systemctl --user start ta-run-day.service`) after a failure (a crash, a held day, or a
-  refusal to start you have fixed; not a stop you or the deadline asked for, and not another
+  (`systemctl --user start ta-run-day.service`) after a failure (a crash, a held day, a
+  refusal to start you have fixed, or run_day's own stop of new decisions on a Claude API
+  failure: after an account failure, once you have fixed its cause, such as with a new key or
+  restored credit, and after repeated other API errors that were all timeouts, 5xx,
+  overloaded or a hanging API, once the outage has passed and `pipeline.check_anthropic` said
+  "accepted" just before the start; not a stop you or the deadline asked for, and not another
   run_day already running) or after a reboot you did not make, such as the provider's
-  maintenance. Every such start goes through the start-of-day broker check. Typing
-  `python -m pipeline.run_day --scheduled` yourself is not covered.
+  maintenance. Every start, scheduled or by hand, goes through the start-of-day broker check.
+  Typing `python -m pipeline.run_day --scheduled` yourself is not covered.
 
 **What runs (all times New York):**
 
@@ -383,21 +387,27 @@ The UI's Live page shows the same.
   out of credit, a spend limit, or the organization on hold). run_day then starts no new
   decision that day; the reconciler and the flat-by keep running. Fix `ANTHROPIC_API_KEY` in
   `.env` (or the account in the Console) and confirm with
-  `.venv/bin/python -m pipeline.check_anthropic` (free). Other API errors (timeouts, a hanging
-  API, 5xx, overloaded): a high alert when 2 decisions in a row fail that way (at most every 15
-  minutes), and no new decision that day after 3 in a row. The end-of-day summary lists those
-  decisions as failed, with their failure class, not as PASSes.
+  `.venv/bin/python -m pipeline.check_anthropic` (free); after the checks in **After a Claude
+  API stop** (below), you may start run_day again the same day. Other API errors (such as
+  timeouts, a hanging API, 5xx, overloaded, connection errors, rate limits or rejected
+  requests): a high alert when 2 decisions in a row fail that way (at most every 15 minutes),
+  and no new decision that day after 3 in a row; **After a Claude API stop** says whether and
+  when you may start it again. The end-of-day summary lists those decisions as failed, with
+  their failure class, not as PASSes.
 - **The watchdog**: "run_day is not running", a stale heartbeat, run_day stopped, or a stale
   reconciler. It repeats at most every 15 minutes, says when it clears, and says at the close
   if it never cleared.
 - **healthchecks.io** (email): the pings stopped (the server, its network or the watchdog is
   down), or a fail ping came (a unit failed, or the watchdog found a problem).
 
-**After a failure** (a crash, a held day, or a refusal to start you have fixed; not a stop you
-or the deadline asked for, and not another run_day already running), **starting run_day
-again** is your call. After a refusal to start (exit 2), fix its cause first:
+**After a failure** (a crash, a held day, a refusal to start you have fixed, or run_day's own
+stop of new decisions on a Claude API failure, under the conditions in **After a Claude API
+stop** below; not a stop you or the deadline asked for, and not another run_day already
+running), **starting run_day again** is your call. After a refusal to start (exit 2), fix its
+cause first:
 `journalctl --user -u ta-run-day.service --since today` shows why it refused. After exit 4,
 another run_day is already running: find it with `ta-status` rather than starting a second.
+After a Claude API stop, see **After a Claude API stop** below first.
 To start it again:
 
 ```bash
@@ -408,6 +418,48 @@ systemctl --user start ta-run-day.service
 Every start goes through the start-of-day check: anything at the broker that today's orders do
 not explain holds the day (exit 5, an alert, no restart). The daily caps continue where they
 were; a restart never resets them.
+
+**After a Claude API stop** (run_day stopped new decisions on a Claude API failure), rule 6
+covers starting it again by hand only under these conditions (#347):
+
+- **An account stop** (the urgent alert: an invalid key, no permission, no credit, a spend
+  limit, the organization on hold): put a new key in `.env`, restore the credit, raise the
+  spend limit or get the hold lifted. Check the key with
+  `.venv/bin/python -m pipeline.check_anthropic` (free). It may not see the credit balance or
+  the spend limit, so check those in the Console. A start with the cause still there uses one
+  more decision and one more symbol (both counted before the first Claude call), then stops
+  again at the end of that decision.
+- **A stop after 3 failed decisions in a row on other API errors**: covered only when every
+  failure in those decisions was a timeout, 5xx, overloaded or a hanging API. Check the last
+  three `run_day_api_failure` entries:
+  `grep '"run_day_api_failure"' ~/trading-agents/journal/decisions.jsonl | tail -3`. Their
+  `classes` (the final failure of each call that still failed after its retry, plus `hanging`
+  for calls still waiting when the decision ended) may hold only `timeout`, `server`,
+  `overloaded` and `hanging`. Any other class (`connection`, `rate_limited`, `request`,
+  `other`) is not covered: a start then is a manual run. A `request` failure (the API
+  rejecting the request, such as a retired model) is not an outage, and the free check cannot
+  see it.
+  The start is covered once the outage has passed, confirmed by
+  `.venv/bin/python -m pipeline.check_anthropic` saying `Claude API key: accepted` (exit 0)
+  **just before** the start. `ta-status` runs that check as its last step, so a `ta-status`
+  just before the start does it. status.anthropic.com may help you judge when. Any other
+  answer or exit code (`NOT CONFIRMED`, `NOT CHECKED`, `REFUSED`, or a refusal to run): do not
+  start it; a start then is a manual run, not covered by rule 6's standing approval.
+
+Then:
+
+- **Wait until it has ended.** The stopped run_day keeps watching until the account is flat or
+  the market closes, and only then exits. While the unit is still active,
+  `systemctl --user start ta-run-day.service` does nothing: no error, and no second run_day.
+  Start it once `ta-status` shows the unit `inactive` (or `failed`, if the start limit was
+  hit) and the heartbeat phase `ended` with today's time, with the two commands under
+  **After a failure** above (`reset-failed` clears `failed`).
+- **What the new run does.** It continues the day's caps: the failed decisions count toward
+  the decision cap and their tokens toward the token cap. The symbols whose decisions failed
+  are decided for today and are not tried again. It makes new decisions only before the entry
+  end (15:30, or the early-close time), with caps left, STOP not set and `trading_enabled`
+  true; otherwise it only reconciles and ends. Each run sends its own end-of-day summary, so
+  the first summary is not the day's end.
 
 **A reboot in the middle of the day** (the provider's maintenance, say) stops run_day
 through its stop path (exit 6; a hard reset skips even that, with no last reconcile pass),

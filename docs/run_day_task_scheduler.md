@@ -3,12 +3,17 @@
 `pipeline.run_day` runs one trading day of decisions. CLAUDE.md rule 6 pre-approves its billed
 calls (Claude, FMP, Alpha Vantage) only when **this task**, the one Ivan sets up, launches it,
 with `paper: true` and all four daily caps enforced. Clicking **Run** on this task yourself
-after a failure (a crash, a held day, or a refusal to start you have fixed; not a stop you or a
-deadline asked for, such as **End task** or the task's time limits, and not another run_day
-already running), or after a reboot you did not make (a power cut, for example), counts as the
-task too: it starts with the same flags, through the same start-of-day broker check, under the
-same daily caps. Typing `python -m pipeline.run_day --scheduled` yourself does not. A Claude
-Code session never creates or changes this task, and never starts `run_day`.
+after a failure (a crash, a held day, a refusal to start you have fixed, or run_day's own stop
+of new decisions on a Claude API failure: after an account failure, once you have fixed its
+cause, such as with a new key or restored credit, and after repeated other API errors that were
+all timeouts, 5xx, overloaded or a hanging API, once the outage has passed and
+`.venv\Scripts\python.exe -m pipeline.check_anthropic` said "accepted" just before the start;
+not a stop you or a deadline asked for, such as **End task** or the task's time limits, and not
+another run_day already running), or after a reboot you did not make (a power cut, for example),
+counts as the task too: it starts with the same flags, through the same start-of-day broker
+check, under the same daily caps. Typing
+`python -m pipeline.run_day --scheduled` yourself does not. A Claude Code session never creates
+or changes this task, and never starts `run_day`.
 
 **Running on a Linux server instead** (unattended, for travel): see
 [server_setup.md](server_setup.md). Exactly one runner on any day: disable both tasks here
@@ -138,7 +143,13 @@ as "approved, not sent".
 - Check **Allow task to be run on demand**.
 - Check **Stop the task if it runs longer than: 8 hours** (a backstop to the trigger's 7).
 - **If the task is already running, then the following rule applies: Do not start a new
-  instance.** (run_day also has its own single-instance lock.)
+  instance.** (run_day also has its own single-instance lock.) So **Run** does nothing while
+  run_day still runs. After it stops new decisions on a Claude API failure, it keeps watching
+  until the account is flat or the market closes: wait until the task is no longer Running
+  before you click **Run** (see the server guide's "After a Claude API stop", which applies
+  here too). On this PC, in PowerShell from the repo folder, check the classes with
+  `Select-String '"run_day_api_failure"' journal\decisions.jsonl | Select-Object -Last 3`
+  and the key with `.venv\Scripts\python.exe -m pipeline.check_anthropic`.
 
 ## While it runs
 
