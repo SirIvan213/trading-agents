@@ -12,7 +12,8 @@ billed, and nothing told Ivan. So:
     toward a later decision;
   - a decision that ends without a model decision while its calls are still waiting on the
     API (the analysts were given up at their timeout before the call's own timeout and retry
-    ran out) failed on a TIMEOUT: a hanging API is caught, not passed off as a PASS;
+    ran out) failed as HANGING: a hanging API is caught, not passed off as a PASS. (A slow
+    API, or analysts whose tools used up their time, look the same: the alert says so.)
   - `failure_class` names the failure from the HTTP status, the API's error type and its
     error code, never from the message text, and never from anything holding the key;
   - an ACCOUNT failure (the key refused, no permission, out of credit, over the spend limit)
@@ -40,6 +41,7 @@ ACCOUNT_CLASSES = (AUTH, PERMISSION, BILLING, SPEND_LIMIT, ON_HOLD)
 # Other API failures: they may pass on their own.
 TIMEOUT, CONNECTION, OVERLOADED, SERVER_ERROR = "timeout", "connection", "overloaded", "server"
 RATE_LIMITED, REQUEST_ERROR, OTHER = "rate_limited", "request", "other"
+HANGING = "hanging"  # run_day: calls still waiting when an undecided decision ended
 
 MEANINGS: dict[str, str] = {
     AUTH: "the API key was refused (HTTP 401, authentication_error: invalid, revoked or "
@@ -55,6 +57,8 @@ MEANINGS: dict[str, str] = {
     RATE_LIMITED: "rate limited (HTTP 429)",
     REQUEST_ERROR: "the API rejected the request (HTTP 4xx)",
     OTHER: "an unexpected API error",
+    HANGING: "Claude calls were still waiting when the analysts' time ran out (a hanging or "
+             "slow API, or analysts out of time)",
 }
 
 SPEND_LIMIT_CODE = "enforced_spend_limit_reached"
@@ -220,10 +224,13 @@ class ApiHealth:
             self._window, self._replies = [], 0
 
     def end(self) -> DecisionApi:
-        """What the current decision's calls did so far."""
+        """What the current decision's calls did, and close it: a call of this decision that
+        ends later (an abandoned analyst's) never counts toward any decision. Calls made
+        between decisions belong to no decision either."""
         with self._lock:
             out = DecisionApi(tuple(self._window), self._replies,
                               self._in_flight.get(self._generation, 0))
+            self._generation += 1
             self._window, self._replies = [], 0
         return out
 

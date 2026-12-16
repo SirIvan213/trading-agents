@@ -581,6 +581,17 @@ def test_check_anthropics_real_client_has_no_retries_and_a_timeout(monkeypatch):
 
 # ======================= review fixes: hanging calls, late calls, crashes =======================
 
+def test_a_call_ending_between_decisions_counts_toward_none():
+    h = ah.ApiHealth()
+    h.begin()
+    gen = h.call_started()
+    h.end()
+    h.call_ended(gen, server_error())  # after end(), before the next begin()
+    h.record(server_error())  # a call made between decisions
+    h.begin()
+    assert h.end() == ah.DecisionApi()
+
+
 def test_a_call_still_waiting_when_the_decision_ends_is_in_flight_then_ignored():
     h = ah.ApiHealth()
     h.begin()
@@ -693,7 +704,9 @@ def test_a_hanging_api_three_decisions_in_a_row_stops_the_day(tmp_path, monkeypa
             t.join(5)
     assert len(dec.calls) == 3
     fails = entries(day, "run_day_api_failure")
-    assert [f["failure_class"] for f in fails] == [ah.TIMEOUT] * 3
+    assert [f["failure_class"] for f in fails] == [ah.HANGING] * 3
+    stop = [m for m in day.notifier.posted if "No new decisions today" in m.body]
+    assert len(stop) == 1 and "analysts' time ran out" in stop[0].body
     assert entries(day, "run_day_end")[0]["reason"] == (
         "no new decisions: 3 decisions in a row failed on the Claude API")
 

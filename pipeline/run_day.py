@@ -107,8 +107,8 @@ from agents.orchestrator import load_checked_limits
 from journal.log import Journal, JournalError
 from journal.orders import APPROVED, SEND_UNKNOWN, SUBMITTING, OrderState
 from pipeline.api_health import (
+    HANGING,
     MEANINGS,
-    TIMEOUT,
     ApiHealth,
     ApiStreak,
     account_alert,
@@ -585,7 +585,7 @@ def _api_stop_reason(cls: str | None) -> str:
 def api_verdict(day: Day, symbol: str, result: Any) -> str | None:
     """After a decision: was it a failed decision (an API failure, and no model decision
     from the Trader)? Calls still waiting on the API when an undecided decision ends (given up
-    at the analysts' timeout) count as a TIMEOUT. Journals a failed decision as
+    at the analysts' timeout) count as HANGING. Journals a failed decision as
     run_day_api_failure, keeps the streak, and returns why the day stops making decisions, or
     None. Never touches the decision's outcome. (The alerts name the symbol as last_symbol:
     the decision itself is its own journal entry.)"""
@@ -593,7 +593,7 @@ def api_verdict(day: Day, symbol: str, result: Any) -> str | None:
     account = day.api_health.account_failure
     trader = getattr(result, "trader", None)
     decided = trader is not None and getattr(trader, "ok", False) is True
-    classes = list(api.classes) + ([TIMEOUT] if api.in_flight and not decided else [])
+    classes = list(api.classes) + ([HANGING] if api.in_flight and not decided else [])
     failed = bool(classes) and not decided
     if failed:
         cls = worst(classes)
