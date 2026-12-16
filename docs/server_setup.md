@@ -18,11 +18,13 @@ only what is different on the server.
   restarts or resets them, and no Claude Code session runs on the server.
 - **Rule 6 covers the server.** Billed calls are pre-approved when `ta-run-day.timer` starts
   run_day, when systemd restarts it under its policy, or when you start the unit by hand
-  (`systemctl --user start ta-run-day.service`) after a failure (a crash, a held day, or a
-  refusal to start you have fixed; not a stop you or the deadline asked for, and not another
-  run_day already running) or after a reboot you did not make, such as the provider's
-  maintenance. Every such start goes through the start-of-day broker check. Typing
-  `python -m pipeline.run_day --scheduled` yourself is not covered.
+  (`systemctl --user start ta-run-day.service`) after a failure (a crash, a held day, a
+  refusal to start you have fixed, or run_day's own stop of new decisions on a Claude API
+  failure whose cause you have fixed, such as a new key or restored credit; not a stop you or
+  the deadline asked for, and not another run_day already running) or after a reboot you did
+  not make, such as the provider's maintenance. Every such start goes through the
+  start-of-day broker check. Typing `python -m pipeline.run_day --scheduled` yourself is not
+  covered.
 
 **What runs (all times New York):**
 
@@ -386,18 +388,28 @@ The UI's Live page shows the same.
   `.venv/bin/python -m pipeline.check_anthropic` (free). Other API errors (timeouts, a hanging
   API, 5xx, overloaded): a high alert when 2 decisions in a row fail that way (at most every 15
   minutes), and no new decision that day after 3 in a row. The end-of-day summary lists those
-  decisions as failed, with their failure class, not as PASSes.
+  decisions as failed, with their failure class, not as PASSes. Starting run_day again the
+  same day, once you have fixed the cause, counts as a start after a failure (rule 6; see
+  **After a failure** below).
 - **The watchdog**: "run_day is not running", a stale heartbeat, run_day stopped, or a stale
   reconciler. It repeats at most every 15 minutes, says when it clears, and says at the close
   if it never cleared.
 - **healthchecks.io** (email): the pings stopped (the server, its network or the watchdog is
   down), or a fail ping came (a unit failed, or the watchdog found a problem).
 
-**After a failure** (a crash, a held day, or a refusal to start you have fixed; not a stop you
-or the deadline asked for, and not another run_day already running), **starting run_day
-again** is your call. After a refusal to start (exit 2), fix its cause first:
+**After a failure** (a crash, a held day, a refusal to start you have fixed, or run_day's own
+stop of new decisions on a Claude API failure whose cause you have fixed; not a stop you or the
+deadline asked for, and not another run_day already running), **starting run_day again** is
+your call. After a refusal to start (exit 2), fix its cause first:
 `journalctl --user -u ta-run-day.service --since today` shows why it refused. After exit 4,
 another run_day is already running: find it with `ta-status` rather than starting a second.
+After a Claude API stop, fix its cause first (a new key in `.env`, restored credit or a raised
+spend limit), and confirm it with `.venv/bin/python -m pipeline.check_anthropic` (free; it
+may not see the credit balance or the spend limit). The stopped run_day keeps watching until
+the account is flat or the market closes, and only then exits: start it again once `ta-status`
+shows the phase `ended` (a start while it still runs exits 4). The symbols whose decisions failed
+count as decided today and are not tried again; the decisions they used still count toward the
+day's cap.
 To start it again:
 
 ```bash

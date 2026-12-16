@@ -56,8 +56,10 @@ checks it against hard risk limits, and gets approval before anything reaches a
      PC, or the systemd timer `ta-run-day.timer` on his server (#298), including that
      service's own restarts under its configured policy (`Restart=on-failure`, at most
      3 starts in 2 hours, each through the start-of-day check). Ivan starting that
-     same task or unit by hand after a failure (a crash, a held day, or a refusal to
-     start Ivan has fixed; not a stop Ivan or the deadline asked for, and not another
+     same task or unit by hand after a failure (a crash, a held day, a refusal to
+     start Ivan has fixed, or run_day's own stop of new decisions on a Claude API
+     failure whose cause Ivan has fixed, for example with a new key or restored
+     credit (#347); not a stop Ivan or the deadline asked for, and not another
      run_day already running), or after a reboot he did not make (for example the
      provider's maintenance), counts as his scheduler too: Task Scheduler's **Run**,
      or `systemctl --user start ta-run-day.service`. Every such start goes through the
