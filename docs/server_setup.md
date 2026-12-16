@@ -21,8 +21,9 @@ only what is different on the server.
   (`systemctl --user start ta-run-day.service`) after a failure (a crash, a held day, a
   refusal to start you have fixed, or run_day's own stop of new decisions on a Claude API
   failure: after an account failure, once you have fixed its cause, such as with a new key or
-  restored credit, and after repeated other API errors, once the outage has passed and
-  `pipeline.check_anthropic` said "accepted" just before the start; not a stop you or the
+  restored credit, and after repeated other API errors that were all timeouts, 5xx,
+  overloaded or a hanging API, once the outage has passed and `pipeline.check_anthropic` said
+  "accepted" just before the start; not a stop you or the
   deadline asked for, and not another run_day already running) or after a reboot you did not
   make, such as the provider's maintenance. Every such start goes through the
   start-of-day broker check. Typing `python -m pipeline.run_day --scheduled` yourself is not
@@ -402,7 +403,8 @@ The UI's Live page shows the same.
 **After a failure** (a crash, a held day, a refusal to start you have fixed, or run_day's own
 stop of new decisions on a Claude API failure, under the conditions in **After a Claude API
 stop** below; not a stop you or the deadline asked for, and not another run_day already
-running), **starting run_day again** is your call. After a refusal to start (exit 2), fix its cause first:
+running), **starting run_day again** is your call. After a refusal to start (exit 2), fix its
+cause first:
 `journalctl --user -u ta-run-day.service --since today` shows why it refused. After exit 4,
 another run_day is already running: find it with `ta-status` rather than starting a second.
 After a Claude API stop, see **After a Claude API stop** below first.
@@ -427,12 +429,20 @@ covers starting it again by hand only under these conditions (#347):
   the spend limit, so check those in the Console. A start with the cause still there uses one
   more decision and one more symbol (both counted before the first Claude call), then stops
   again at the end of that decision.
-- **A stop after 3 failed decisions in a row on other API errors** (timeouts, a hanging API,
-  5xx, overloaded): covered once the outage has passed, confirmed by
+- **A stop after 3 failed decisions in a row on other API errors**: covered only when every
+  failure in those decisions was a timeout, 5xx, overloaded or a hanging API. Check the last
+  three `run_day_api_failure` entries:
+  `grep '"run_day_api_failure"' ~/trading-agents/journal/decisions.jsonl | tail -3`. Their
+  `classes` may hold only `timeout`, `server`, `overloaded` and `hanging`. Any other class
+  (`connection`, `rate_limited`, `request`, `other`) is not covered: a start then is a manual
+  run. A `request` failure (the API rejecting the request, such as a retired model) is not an
+  outage, and the free check cannot see it.
+  The start is covered once the outage has passed, confirmed by
   `.venv/bin/python -m pipeline.check_anthropic` saying `Claude API key: accepted` (exit 0)
-  **just before** the start (status.anthropic.com may help you judge when). Any other answer
-  (`NOT CONFIRMED`, `REFUSED`): do not start it; a start then is a manual run, not covered by
-  rule 6's standing approval.
+  **just before** the start. `ta-status` runs that check as its last step, so a `ta-status`
+  just before the start does it. status.anthropic.com may help you judge when. Any other
+  answer or exit code (`NOT CONFIRMED`, `NOT CHECKED`, `REFUSED`, or a refusal to run): do not
+  start it; a start then is a manual run, not covered by rule 6's standing approval.
 
 Then:
 

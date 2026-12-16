@@ -58,17 +58,19 @@ checks it against hard risk limits, and gets approval before anything reaches a
      3 starts in 2 hours, each through the start-of-day check). Ivan starting that
      same task or unit by hand after a failure (a crash, a held day, a refusal to
      start Ivan has fixed, or run_day's own stop of new decisions on a Claude API
-     failure (#347): after an account failure, once Ivan has fixed its cause, for
-     example with a new key or restored credit, and after repeated other API errors
-     (timeouts, 5xx, overloaded, a hanging API), once the outage has passed, confirmed
-     by `python -m pipeline.check_anthropic` saying "accepted" just before the start;
-     not a stop Ivan or the deadline asked for, and not another run_day already
-     running), or after a reboot he did not make (for example the provider's
-     maintenance), counts as his scheduler too: Task Scheduler's **Run**, or
-     `systemctl --user start ta-run-day.service`. Every such start goes through the
-     start-of-day broker check, with the same flags, the same caps and the same
-     machine's daily budget. Typing `python -m pipeline.run_day --scheduled` himself
-     does not count. Exactly one of the two schedulers is enabled on any New York day.
+     failure under the conditions below; not a stop Ivan or the deadline asked for,
+     and not another run_day already running), or after a reboot he did not make (for
+     example the provider's maintenance), counts as his scheduler too: Task
+     Scheduler's **Run**, or `systemctl --user start ta-run-day.service`. After
+     run_day's Claude API stop (#347), such a start counts only: after an account
+     failure, once Ivan has fixed its cause, for example with a new key or restored
+     credit; after repeated other API errors that were all timeouts, 5xx, overloaded
+     or a hanging API, once the outage has passed, confirmed by
+     `python -m pipeline.check_anthropic` saying "accepted" just before the start.
+     Every such start goes through the start-of-day broker check, with the same
+     flags, the same caps and the same machine's daily budget. Typing
+     `python -m pipeline.run_day --scheduled` himself does not count. Exactly one of
+     the two schedulers is enabled on any New York day.
      Each machine keeps its own daily budget, so the switch between them happens only
      between trading days, never during one;
    - `paper` is `true`;
