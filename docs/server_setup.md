@@ -393,8 +393,8 @@ The UI's Live page shows the same.
   timeouts, a hanging API, 5xx, overloaded, connection errors, rate limits or rejected
   requests): a high alert when 2 decisions in a row fail that way (at most every 15 minutes),
   and no new decision that day after 3 in a row; **After a Claude API stop** says whether and
-  when you may start it again. The end-of-day summary
-  lists those decisions as failed, with their failure class, not as PASSes.
+  when you may start it again. The end-of-day summary lists those decisions as failed, with
+  their failure class, not as PASSes.
 - **The watchdog**: "run_day is not running", a stale heartbeat, run_day stopped, or a stale
   reconciler. It repeats at most every 15 minutes, says when it clears, and says at the close
   if it never cleared.
@@ -434,11 +434,12 @@ covers starting it again by hand only under these conditions (#347):
   failure in those decisions was a timeout, 5xx, overloaded or a hanging API. Check the last
   three `run_day_api_failure` entries:
   `grep '"run_day_api_failure"' ~/trading-agents/journal/decisions.jsonl | tail -3`. Their
-  `classes` (every failed call in that decision, retries included) may hold only `timeout`,
-  `server`, `overloaded` and `hanging`. Any other class (`connection`, `rate_limited`,
-  `request`, `other`) is not covered: a start then is a manual run. A `request` failure (the
-  API rejecting the request, such as a retired model) is not an outage, and the free check
-  cannot see it.
+  `classes` (the final failure of each call that still failed after its retry, plus `hanging`
+  for calls still waiting when the decision ended) may hold only `timeout`, `server`,
+  `overloaded` and `hanging`. Any other class (`connection`, `rate_limited`, `request`,
+  `other`) is not covered: a start then is a manual run. A `request` failure (the API
+  rejecting the request, such as a retired model) is not an outage, and the free check cannot
+  see it.
   The start is covered once the outage has passed, confirmed by
   `.venv/bin/python -m pipeline.check_anthropic` saying `Claude API key: accepted` (exit 0)
   **just before** the start. `ta-status` runs that check as its last step, so a `ta-status`
