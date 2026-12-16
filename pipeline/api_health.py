@@ -6,8 +6,13 @@ On 2026-12-14 and 12-15 every decision on the server failed because the Anthropi
 invalid (HTTP 401): the analysts ended in api_error, the Trader was a forced PASS, no token was
 billed, and nothing told Ivan. So:
 
-  - every Claude call run_day makes goes through pipeline.metering.MeteredClient, which reports
-    the call's final failure (after its one retry) to the day's ApiHealth;
+  - every Claude call run_day makes goes through pipeline.metering.MeteredClient, which tells
+    the day's ApiHealth when the call starts and how it ended (after its one retry). Each call
+    belongs to the decision it started in: a late answer of an abandoned call never counts
+    toward a later decision;
+  - a decision that ends without a model decision while its calls are still waiting on the
+    API (the analysts were given up at their timeout before the call's own timeout and retry
+    ran out) failed on a TIMEOUT: a hanging API is caught, not passed off as a PASS;
   - `failure_class` names the failure from the HTTP status, the API's error type and its
     error code, never from the message text, and never from anything holding the key;
   - an ACCOUNT failure (the key refused, no permission, out of credit, over the spend limit)
@@ -16,7 +21,8 @@ billed, and nothing told Ivan. So:
   - any other API failure (a timeout, a lost connection, 5xx, overloaded, a rate limit, a
     rejected request) counts toward ApiStreak: WARN_AFTER decisions in a row that failed that
     way alert (high, at most every REPEAT_S), STOP_AFTER in a row stop new decisions for the
-    day. One decision without such a failure resets the count.
+    day. One decision without such a failure that got at least one API reply resets the
+    count.
 The reconciler and the flat-by never read any of this: they keep running either way.
 """
 from __future__ import annotations
@@ -29,7 +35,8 @@ from typing import Any
 
 # Account classes: every later call fails the same way until Ivan fixes the key or the account.
 AUTH, PERMISSION, BILLING, SPEND_LIMIT = "auth", "permission", "billing", "spend_limit"
-ACCOUNT_CLASSES = (AUTH, PERMISSION, BILLING, SPEND_LIMIT)
+ON_HOLD = "on_hold"
+ACCOUNT_CLASSES = (AUTH, PERMISSION, BILLING, SPEND_LIMIT, ON_HOLD)
 # Other API failures: they may pass on their own.
 TIMEOUT, CONNECTION, OVERLOADED, SERVER_ERROR = "timeout", "connection", "overloaded", "server"
 RATE_LIMITED, REQUEST_ERROR, OTHER = "rate_limited", "request", "other"
@@ -39,7 +46,8 @@ MEANINGS: dict[str, str] = {
           "missing)",
     PERMISSION: "the API key is not allowed to make this request (HTTP 403, permission_error)",
     BILLING: "the account is out of credit or has a billing problem (HTTP 402, billing_error)",
-    SPEND_LIMIT: "the account reached its spend limit (HTTP 429, enforced_spend_limit_reached)",
+    SPEND_LIMIT: "the account reached a spend limit (error code ..._spend_limit_reached)",
+    ON_HOLD: "the organization is on hold (error code organization_on_hold)",
     TIMEOUT: "the request timed out",
     CONNECTION: "no connection to the API",
     OVERLOADED: "the API is overloaded (HTTP 529)",
@@ -50,6 +58,13 @@ MEANINGS: dict[str, str] = {
 }
 
 SPEND_LIMIT_CODE = "enforced_spend_limit_reached"
+# error.details.error_code values that are account failures whatever the status (anthropic
+# 2.18's ErrorDetails): the enforced, contract and linked-organization spend limits end in
+# SPEND_LIMIT_SUFFIX; these name billing that cannot go through.
+SPEND_LIMIT_SUFFIX = "spend_limit_reached"
+BILLING_CODES = frozenset({"linked_organization_billing_unavailable", "user_profile_not_billable",
+                           "user_profile_billing_not_authorized"})
+ON_HOLD_CODE = "organization_on_hold"
 WARN_AFTER = 2  # decisions in a row failed on other API errors: alert (high)
 STOP_AFTER = 3  # ... and stop new decisions for the rest of the day
 REPEAT_S = 15 * 60  # the warning repeats at most this often
@@ -80,14 +95,19 @@ def failure_class(exc: BaseException) -> str | None:
     etype = etype if isinstance(etype, str) else _body_prop(exc, "error", "type")
     code = getattr(exc, "error_code", None)
     code = code if isinstance(code, str) else _body_prop(exc, "error", "details", "error_code")
+    if isinstance(code, str):  # the most specific: it names the cause
+        if code.endswith(SPEND_LIMIT_SUFFIX):
+            return SPEND_LIMIT
+        if code in BILLING_CODES:
+            return BILLING
+        if code == ON_HOLD_CODE:
+            return ON_HOLD
     if status == 401 or etype == "authentication_error":
         return AUTH
     if status == 403 or etype == "permission_error":
         return PERMISSION
     if status == 402 or etype == "billing_error":
         return BILLING
-    if code == SPEND_LIMIT_CODE:
-        return SPEND_LIMIT
     if status is None:  # no answer: a timeout is a kind of connection error in the SDK
         names = {c.__name__ for c in type(exc).__mro__}
         if "APITimeoutError" in names:
@@ -128,47 +148,83 @@ def worst(classes: list[str]) -> str | None:
     return classes[0] if classes else None
 
 
+@dataclass(frozen=True)
+class DecisionApi:
+    """What a decision's Claude calls did: the failure classes of the calls that started in it
+    (in order), how many got a reply, and how many were still waiting when it ended."""
+
+    classes: tuple[str, ...] = ()
+    replies: int = 0
+    in_flight: int = 0
+
+
 class ApiHealth:
-    """The day's record of failed Claude calls, shared by the metered client (any thread) and
-    run_day (the main thread). `record` never raises."""
+    """The day's record of Claude calls, shared by the metered client (any thread) and run_day
+    (the main thread). Every method is thread-safe and never raises."""
 
     def __init__(self, on_account: Callable[[str], None] | None = None) -> None:
         self._lock = threading.Lock()
+        self._generation = 0  # the current decision; begin() starts the next one
         self._window: list[str] = []
+        self._replies = 0
+        self._in_flight: dict[int, int] = {}  # generation -> calls not ended yet
         self.account_failure: str | None = None  # the first account class seen today
         self.on_account = on_account
 
-    def record(self, exc: BaseException) -> str | None:
-        """Note one call's final failure; returns its class (None: not an API error). The
-        first account failure of the day calls `on_account` at once (best effort)."""
+    def call_started(self) -> int:
+        """A call starts: returns its generation, to pass to call_ended."""
+        with self._lock:
+            gen = self._generation
+            self._in_flight[gen] = self._in_flight.get(gen, 0) + 1
+            return gen
+
+    def call_ended(self, generation: int, exc: BaseException | None = None) -> str | None:
+        """The call of `generation` ended: a reply (exc None) or its final failure. Returns
+        the failure class (None: a reply, or not an API failure such as a cap reached). Only a
+        call of the current decision counts toward it; an account failure counts whenever it
+        comes, and the first one of the day calls `on_account` at once (best effort)."""
         try:
-            cls = failure_class(exc)
+            cls = failure_class(exc) if exc is not None else None
         except Exception:  # noqa: BLE001 - never into the agents' path
-            return None
-        if cls is None:
-            return None
+            cls = None
         first = False
         with self._lock:
-            self._window.append(cls)
+            left = self._in_flight.get(generation, 0) - 1
+            if left > 0:
+                self._in_flight[generation] = left
+            else:
+                self._in_flight.pop(generation, None)
+            if generation == self._generation:
+                if exc is None:
+                    self._replies += 1
+                elif cls is not None:
+                    self._window.append(cls)
             if is_account(cls) and self.account_failure is None:
                 self.account_failure = cls
                 first = True
         if first and self.on_account is not None:
             try:
-                self.on_account(cls)
+                self.on_account(cls)  # type: ignore[arg-type]
             except Exception:  # noqa: BLE001 - a notification never touches a decision
                 pass
         return cls
 
-    def begin(self) -> None:
-        """A decision starts: forget the last decision's failures."""
-        with self._lock:
-            self._window = []
+    def record(self, exc: BaseException) -> str | None:
+        """One failed call of the current decision (started and ended now)."""
+        return self.call_ended(self.call_started(), exc)
 
-    def end(self) -> list[str]:
-        """The failure classes recorded since `begin`, in order."""
+    def begin(self) -> None:
+        """A decision starts: a new generation, with nothing recorded yet."""
         with self._lock:
-            out, self._window = self._window, []
+            self._generation += 1
+            self._window, self._replies = [], 0
+
+    def end(self) -> DecisionApi:
+        """What the current decision's calls did so far."""
+        with self._lock:
+            out = DecisionApi(tuple(self._window), self._replies,
+                              self._in_flight.get(self._generation, 0))
+            self._window, self._replies = [], 0
         return out
 
 
@@ -195,5 +251,5 @@ class ApiStreak:
         return False, False
 
     def succeeded(self) -> None:
-        """A decision without an API failure: the count starts again."""
+        """A decision without an API failure that got an API reply: the count starts again."""
         self.count = 0

@@ -380,12 +380,13 @@ The UI's Live page shows the same.
   own alert. Look with `ta-status` and `journalctl --user -u ta-run-day.service --since today`.
 - **The Claude API** (run_day's own alerts): an **urgent** "MANUAL ACTION NEEDED" at the first
   Claude call refused for the key or the account (HTTP 401 invalid key, 403 no permission, 402
-  out of credit, or the spend limit). run_day then starts no new decision that day; the
-  reconciler and the flat-by keep running. Fix `ANTHROPIC_API_KEY` in `.env` (or the account in
-  the Console) and confirm with `.venv/bin/python -m pipeline.check_anthropic` (free). Other
-  API errors (timeouts, 5xx, overloaded): a high alert when 2 decisions in a row fail that way
-  (at most every 15 minutes), and no new decision that day after 3 in a row. The end-of-day
-  summary lists those decisions as failed, with their failure class, not as PASSes.
+  out of credit, a spend limit, or the organization on hold). run_day then starts no new
+  decision that day; the reconciler and the flat-by keep running. Fix `ANTHROPIC_API_KEY` in
+  `.env` (or the account in the Console) and confirm with
+  `.venv/bin/python -m pipeline.check_anthropic` (free). Other API errors (timeouts, a hanging
+  API, 5xx, overloaded): a high alert when 2 decisions in a row fail that way (at most every 15
+  minutes), and no new decision that day after 3 in a row. The end-of-day summary lists those
+  decisions as failed, with their failure class, not as PASSes.
 - **The watchdog**: "run_day is not running", a stale heartbeat, run_day stopped, or a stale
   reconciler. It repeats at most every 15 minutes, says when it clears, and says at the close
   if it never cleared.

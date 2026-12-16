@@ -19,9 +19,10 @@ On a failure:
   - a retryable failure (no answer, or HTTP 408, 409, 429 or 5xx) is retried ONCE, here,
     through the meter: the retry reserves its own worst case (Ivan's decision on #156).
 So the day's tokens used plus reserved never pass the cap.
-With an ApiHealth (pipeline/api_health.py), a call's final failure (after its one retry) is
-also reported there, so run_day can tell an invalid key from a passing outage. The exception
-is raised to the agents unchanged, and the metering is the same either way.
+With an ApiHealth (pipeline/api_health.py), each call's start and its end (a reply, or the
+final failure after its one retry) are also reported there, so run_day can tell an invalid
+key from a passing outage, and a hanging API from a PASS. The reply or the exception reaches
+the agents unchanged, and the metering is the same either way.
 
 FMP and Alpha Vantage (`metered_fetch`): count the request on disk, then make it. At the cap
 the fetch raises CapReached instead of requesting: the calendar caches turn that into a
@@ -136,14 +137,16 @@ class MeteredClient:
         return response
 
     def _metered_create(self, messages: Any, kwargs: dict[str, Any]) -> Any:
-        try:
+        if self._health is None:
             return self._with_retry(messages, kwargs)
-        except CapReached:
-            raise  # no call was made: not an API failure
-        except Exception as exc:
-            if self._health is not None:
-                self._health.record(exc)  # never raises
+        gen = self._health.call_started()  # never raises
+        try:
+            response = self._with_retry(messages, kwargs)
+        except BaseException as exc:  # CapReached too: it ends the call, as no API failure
+            self._health.call_ended(gen, exc)
             raise
+        self._health.call_ended(gen)
+        return response
 
     def _with_retry(self, messages: Any, kwargs: dict[str, Any]) -> Any:
         try:

@@ -4,6 +4,9 @@
     python -m pipeline.check_anthropic --env-file PATH
     python -m pipeline.check_anthropic --no-dotenv
 
+Ivan runs it (ta-status runs it too). It is a real request with the real key, though free: a
+Claude Code session runs it only when Ivan asks in that session.
+
 It makes ONE request: GET /v1/models (the model list, limit 1). Listing models is free: no
 tokens, no Claude call, no FMP, Alpha Vantage or Alpaca request, and it writes nothing. The
 SDK's retries are off, so it is exactly one request. It prints only the HTTP status and what
@@ -15,9 +18,10 @@ over its spend limit, so "accepted" proves the key, not the balance. run_day see
 first billed call, alerts at once (urgent) and stops new decisions for the day.
 
 Exit codes: 0 the key is accepted; 5 the key or the account is refused (HTTP 401, 403, 402,
-or the spend limit); 2 refused before any request (bad option, unreadable .env, no key);
-3 the request failed otherwise (network, timeout, rate limit, HTTP 5xx): nothing is known
-about the key. 1 is left out: Python exits 1 on a crash, which must never read as "refused".
+a spend limit, or the organization on hold); 2 refused before any request (bad option,
+unreadable .env, no key); 3 the request failed otherwise (network, timeout, rate limit, HTTP
+5xx): nothing is known about the key. 1 is left out: Python exits 1 on a crash, which must
+never read as "refused".
 """
 from __future__ import annotations
 

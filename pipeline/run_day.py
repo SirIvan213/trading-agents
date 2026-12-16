@@ -36,7 +36,8 @@ The day (New York time, the NYSE calendar in tools/market_calendar.py):
      trading_enabled is not true (#298 PR 2): one alert when entries stop, one line when
      they resume; the reconciler and the flat-by go on. It also stops making decisions on
      a Claude API failure (pipeline/api_health.py): at once, with an urgent alert, when the
-     key or the account is refused (HTTP 401, 403, 402, or the spend limit); after
+     key or the account is refused (HTTP 401, 403, 402, a spend limit, or the organization
+     on hold); after
      api_health.STOP_AFTER decisions in a row that failed on other API errors (a high alert
      from api_health.WARN_AFTER in a row, at most every 15 minutes);
   7. with a broker (#248): it keeps the reconciler running until the account is flat or the
@@ -107,6 +108,7 @@ from journal.log import Journal, JournalError
 from journal.orders import APPROVED, SEND_UNKNOWN, SUBMITTING, OrderState
 from pipeline.api_health import (
     MEANINGS,
+    TIMEOUT,
     ApiHealth,
     ApiStreak,
     account_alert,
@@ -582,27 +584,32 @@ def _api_stop_reason(cls: str | None) -> str:
 
 def api_verdict(day: Day, symbol: str, result: Any) -> str | None:
     """After a decision: was it a failed decision (an API failure, and no model decision
-    from the Trader)? Journals it as run_day_api_failure, keeps the streak, and returns why
-    the day stops making decisions, or None. Never touches the decision's outcome."""
-    classes = day.api_health.end()
+    from the Trader)? Calls still waiting on the API when an undecided decision ends (given up
+    at the analysts' timeout) count as a TIMEOUT. Journals a failed decision as
+    run_day_api_failure, keeps the streak, and returns why the day stops making decisions, or
+    None. Never touches the decision's outcome. (The alerts name the symbol as last_symbol:
+    the decision itself is its own journal entry.)"""
+    api = day.api_health.end()
     account = day.api_health.account_failure
     trader = getattr(result, "trader", None)
     decided = trader is not None and getattr(trader, "ok", False) is True
+    classes = list(api.classes) + ([TIMEOUT] if api.in_flight and not decided else [])
     failed = bool(classes) and not decided
     if failed:
         cls = worst(classes)
+        fields: dict[str, Any] = {"in_a_row": day.api_streak.count + 1}
         day.note("run_day_api_failure", symbol=symbol,
                  run_id=getattr(result, "ledger_run_id", None), failure_class=cls,
-                 classes=sorted(set(classes)), in_a_row=day.api_streak.count + 1)
+                 classes=sorted(set(classes)), **({} if is_account(cls) else fields))
         day.write(f"{symbol}: failed on the Claude API ({cls}: {MEANINGS.get(cls, cls)})")
     if is_account(account):
         if day.api_stopped is None:
             day.api_stopped = _api_stop_reason(account)
-            day.alert(account_alert(account), notify=False, symbol=symbol,
+            day.alert(account_alert(account), notify=False, last_symbol=symbol,
                       failure_class=account)
         return day.api_stopped
     if not failed:
-        if result is not None:  # a decision that ran without an API failure
+        if api.replies:  # the API answered and nothing failed: the count starts again
             day.api_streak.succeeded()
         return None
     warn, stop = day.api_streak.failed(day.clock())
@@ -613,12 +620,12 @@ def api_verdict(day: Day, symbol: str, result: Any) -> str | None:
         day.alert(f"Claude API: {n} decisions in a row failed on API errors (the last: {what})."
                   " No new decisions today. The reconciler and the flat-by keep running. "
                   "Check status.anthropic.com, and python -m pipeline.check_anthropic",
-                  symbol=symbol, failure_class=cls, in_a_row=n)
+                  last_symbol=symbol, failure_class=cls, in_a_row=n)
         return day.api_stopped
     if warn:
         day.alert(f"Claude API: {n} decisions in a row failed on API errors (the last: {what})."
                   f" At {day.api_streak.stop_after} in a row, no new decisions today",
-                  symbol=symbol, failure_class=cls, in_a_row=n)
+                  last_symbol=symbol, failure_class=cls, in_a_row=n)
     return None
 
 
