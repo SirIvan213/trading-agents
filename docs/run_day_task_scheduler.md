@@ -147,7 +147,9 @@ as "approved, not sent".
   run_day still runs. After it stops new decisions on a Claude API failure, it keeps watching
   until the account is flat or the market closes: wait until the task is no longer Running
   before you click **Run** (see the server guide's "After a Claude API stop", which applies
-  here too).
+  here too). On this PC, check the classes with
+  `Select-String '"run_day_api_failure"' journal\decisions.jsonl | Select-Object -Last 3`
+  and the key with `.venv\Scripts\python.exe -m pipeline.check_anthropic`.
 
 ## While it runs
 
