@@ -992,6 +992,34 @@ def test_recast_guard_rule_a_same_value_10ka_still_derives():
     assert "restatement" in out["catalysts"]  # a /A filing supplied the full-year value
 
 
+def test_blocked_q4_amended_10ka_flags_restatement_inside_window():
+    # The 10-K/A changes FY2025 revenue, so Q4 is not derived (no Q4 row). The blocked
+    # Q4 is still a returned quarter here, so its /A full-year source must flag restatement.
+    rev = [
+        q("2025-07-01", "2025-09-30", 330, "2025-11-01"),
+        q("2025-01-01", "2025-09-30", 990, "2025-11-01"),
+        fyq("2025-01-01", "2025-12-31", 1300, "2026-02-15"),
+        fyq("2025-01-01", "2025-12-31", 1350, "2026-03-15", form="10-K/A"),
+    ]
+    out = E.earnings_facts(build(revenue=rev), date(2026, 3, 20), quarters=4)
+    assert [r["end"] for r in out["quarters"]] == ["2025-09-30"]
+    assert any("not derived for revenue" in n for n in out["notes"])
+    assert "restatement" in out["catalysts"]
+
+
+def test_blocked_q4_amended_10ka_outside_window_does_not_flag():
+    rev = [
+        q("2025-07-01", "2025-09-30", 330, "2025-11-01"),
+        q("2025-01-01", "2025-09-30", 990, "2025-11-01"),
+        fyq("2025-01-01", "2025-12-31", 1300, "2026-02-15"),
+        fyq("2025-01-01", "2025-12-31", 1350, "2026-03-15", form="10-K/A"),
+        q("2026-01-01", "2026-03-31", 400, "2026-05-05"),
+    ]
+    out = E.earnings_facts(build(revenue=rev), date(2026, 6, 1), quarters=1)
+    assert [r["end"] for r in out["quarters"]] == ["2026-03-31"]
+    assert "restatement" not in out["catalysts"]
+
+
 def test_recast_guard_rule_b_prior_year_recast_in_the_10k_blocks():
     # FY2025 is unchanged at 1,300, but the same 10-K recasts FY2024 from 1,200 to 1,100:
     # the 10-K is on a new basis, the 9M (990, old 10-Q) may not be -> no derivation
