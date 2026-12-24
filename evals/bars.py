@@ -39,28 +39,28 @@ from evals.barcache import (
     previous_session,
     session,
 )
-from evals.benchmarks import BENCHMARK, trading_days
+from evals.benchmarks import BENCHMARK, active_days
 from evals.costs import load_fees
 from evals.source import REPO, EvalsError, load
 from evals.trades import build
 from pipeline.smoke_common import load_dotenv
 from tools.bars import fetch_bars
+from tools.config import Limits, load_limits
 
 MIN_INTERVAL_S = 0.35
 RETRY_WAIT_S = 10.0
 Need = tuple[str, str, date]  # (timeframe, symbol, day)
 
 
-def needs(entries: list[dict], rows: Iterable[dict]) -> list[Need]:
+def needs(entries: list[dict], rows: Iterable[dict], limits: Limits) -> list[Need]:
     """Every cache file the scoring needs: each row's (symbol, day) minute bars, and SPY's
-    minute bars and daily bars (each trading day and the session before it)."""
+    minute bars and daily bars (each counted day, evals.benchmarks.active_days, and the
+    session before it)."""
     out: set[Need] = set()
     for r in rows:
         if isinstance(r.get("symbol"), str) and isinstance(r.get("day"), date):
             out.add((MINUTE, check_symbol(r["symbol"]), r["day"]))
-    for d in trading_days(entries):
-        if session(d) is None:
-            continue
+    for d in active_days(entries, limits):
         out |= {(MINUTE, BENCHMARK, d), (DAILY, BENCHMARK, d),
                 (DAILY, BENCHMARK, previous_session(d))}
     return sorted(out, key=lambda n: (n[0], n[1], n[2]))
@@ -102,10 +102,18 @@ class AlpacaFetcher:
         raise AssertionError("unreachable")  # pragma: no cover
 
 
-def fetch_missing(cache: BarCache, wanted: list[Need], fetcher: Fetcher) -> int:
-    """Fetch what the cache lacks: minute bars one request per (symbol, day); daily bars one
-    request per symbol over its days, split into one file per session day. Returns the
-    number of cache files written."""
+def ny_today(now: datetime | None = None) -> date:
+    return (now or datetime.now(NY)).astimezone(NY).date()
+
+
+def fetch_missing(cache: BarCache, wanted: list[Need], fetcher: Fetcher,
+                  today: date) -> int:
+    """Fetch what the cache lacks, for days BEFORE `today` (New York) only: a day still in
+    progress, or whose daily bar may not be final, is never fetched, so the cache never
+    keeps a partial day. Minute bars: one request per (symbol, day). Daily bars: one request
+    per symbol over its days, one file per day that has a bar (a day without one stays
+    missing and is asked for again next time). Returns the number of files written."""
+    wanted = [n for n in wanted if n[2] < today]
     written = 0
     for tf, symbol, day in wanted:
         if tf != MINUTE or cache.has(tf, symbol, day):
@@ -127,14 +135,16 @@ def fetch_missing(cache: BarCache, wanted: list[Need], fetcher: Fetcher) -> int:
             if when is not None:
                 by_day.setdefault(when.astimezone(NY).date(), []).append(item)
         for d in days:
-            cache.save(DAILY, symbol, d, by_day.get(d, []))
-            written += 1
+            if by_day.get(d):
+                cache.save(DAILY, symbol, d, by_day[d])
+                written += 1
     return written
 
 
-def main(argv: list[str] | None = None, *, fetcher: Fetcher | None = None) -> int:
+def main(argv: list[str] | None = None, *, fetcher: Fetcher | None = None,
+         now: datetime | None = None) -> int:
     """Exit codes: 0 nothing missing (or all fetched), 1 a fetch failed, 2 bad input, 3 bars
-    are missing and --fetch was not given."""
+    are still missing (no --fetch, or a day not over yet, or a reply without that day)."""
     p = argparse.ArgumentParser(prog="python -m evals.bars",
                                 description="List, or fetch (--fetch), the bars evals needs.")
     p.add_argument("--journal", type=Path, required=True,
@@ -151,15 +161,22 @@ def main(argv: list[str] | None = None, *, fetcher: Fetcher | None = None) -> in
                    help="the .env with the Alpaca keys (default: .env at the repo root)")
     args = p.parse_args(argv)
     try:
+        limits = load_limits()
         fees, _ = load_fees(args.config)
         source = load(args.journal, args.records)
         ledger = build(source, fees)
         cache = BarCache(args.cache, args.feed)
-        wanted = needs(source.entries, ledger.closed + ledger.open + ledger.not_taken)
+        wanted = needs(source.entries, ledger.closed + ledger.open + ledger.not_taken,
+                       limits)
         missing = [n for n in wanted if not cache.has(*n)]
-    except EvalsError as exc:
+    except (EvalsError, OSError, ValueError) as exc:
         print(f"evals.bars: {exc}", file=sys.stderr)
         return 2
+    today = ny_today(now)
+    later = [n for n in missing if n[2] >= today]
+    if later:
+        print(f"{len(later)} of them are for today or later: never fetched before the day "
+              "is over.")
     print(f"{len(wanted)} bar files needed, {len(missing)} missing from the cache "
           f"({args.feed}).")
     for tf, symbol, day in missing[:50]:
@@ -179,13 +196,17 @@ def main(argv: list[str] | None = None, *, fetcher: Fetcher | None = None) -> in
             return 2
         fetcher = AlpacaFetcher(args.feed)
     try:
-        written = fetch_missing(cache, missing, fetcher)
+        written = fetch_missing(cache, missing, fetcher, today)
     except (RuntimeError, ValueError, EvalsError) as exc:
         print(f"evals.bars: a fetch failed ({type(exc).__name__}: {str(exc)[:200]})",
               file=sys.stderr)
         return 1
     requests: Any = getattr(fetcher, "requests", "n/a")
     print(f"Fetched: {written} cache files written, {requests} requests.")
+    still = [n for n in wanted if not cache.has(*n)]
+    if still:
+        print(f"Still missing: {len(still)} (today or later, or no bar in the reply).")
+        return 3
     return 0
 
 

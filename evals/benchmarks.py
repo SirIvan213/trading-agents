@@ -4,17 +4,27 @@
 
 Reads bars from the local cache only (python -m evals.bars fetches them); no request here.
 
-  - H1, SPY close-to-close (decision 2: the benchmark that binds): on each trading day the
-    agent ran (run_day_start), the account capital in SPY from the previous session's close
-    to the day's close: capital x (close / previous close - 1). The same capital each day,
-    like the account the agent trades. Total = the sum over the days;
+The days (pre-registered): a day counts for every benchmark only when run_day ran at least one
+scan cycle in the entry window that day (a run_day_scan entry at or after that day's
+entry-window start). A held day stops before any scan, and a day with new entries stopped
+(config/STOP or trading_enabled false) runs no cycle scan, so both are no-trade days for every
+benchmark too (#334 section 2). Agent trades on a day that does not count are reported apart.
+
+  - H1, SPY close-to-close (decision 2: the benchmark that binds): on each counted day, the
+    account capital in SPY from the previous session's close to the day's close: capital x
+    (close / previous close - 1). The same capital each day, like the account the agent
+    trades; the total is the sum over the days. PRICE return only: the bars are unadjusted
+    (adjustment=raw), so dividends are not included (about 1.2% a year for SPY, in the
+    agent's favour);
   - H1 intraday (a diagnostic only): the same capital in SPY from the first price at the
-    entry window's start (09:45) to the last close before the flat-by;
+    day's entry-window start to its flat-by exit;
   - H2, same-symbol hold: each closed trade's filled shares bought at the actual fill and
-    held to the last close before the flat-by, no stop, no target, minus the same sell fees;
+    held to the flat-by exit, no stop, no target, minus the same sell fees;
   - MAE and MFE (evals.excursion) for each closed trade.
-Capital, entry window and flat-by come from the limits (config/limits.json, or --capital).
-Money in Decimal, P&L rounded to the cent.
+The flat-by exit (barcache.flat_by_exit): the close of the bar starting at the day's flat-by
+(12:55 on an early close), else of the last bar before it. Capital and the entry window come
+from the limits (config/limits.json; --capital overrides the capital). Money in Decimal,
+P&L rounded to the cent.
 """
 from __future__ import annotations
 
@@ -22,7 +32,7 @@ import argparse
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict
-from datetime import date, datetime, time
+from datetime import date, datetime
 from decimal import ROUND_HALF_EVEN, Decimal
 from pathlib import Path
 from typing import Any
@@ -33,16 +43,17 @@ from evals.barcache import (
     BarCache,
     MissingBars,
     bar_at,
-    last_close_before,
+    flat_by_exit,
     previous_session,
     session,
 )
 from evals.costs import FeeSchedule, load_fees
 from evals.excursion import excursion
-from evals.source import EvalsError, dec, load, to_json, write_text
+from evals.source import EvalsError, aware, dec, load, to_json, write_text
 from evals.stats import daily_differences, summarize
 from evals.trades import build
-from tools.config import load_limits
+from tools.config import Limits, load_limits
+from tools.market_calendar import CalendarError, day_times
 
 BENCHMARK = "SPY"
 CENTS = Decimal("0.01")
@@ -52,15 +63,21 @@ def cents(value: Decimal) -> Decimal:
     return value.quantize(CENTS, rounding=ROUND_HALF_EVEN)
 
 
-def trading_days(entries: Iterable[dict]) -> list[date]:
-    """The New York days run_day started on (run_day_start's "day"), oldest first."""
+def active_days(entries: Iterable[dict], limits: Limits) -> list[date]:
+    """The days that count (module docstring): a run_day_scan at or after the day's
+    entry-window start. Oldest first."""
     days = set()
     for e in entries:
-        if e.get("status") == "run_day_start" and isinstance(e.get("day"), str):
-            try:
-                days.add(date.fromisoformat(e["day"]))
-            except ValueError:
-                continue
+        at = aware(e.get("at")) if e.get("status") == "run_day_scan" else None
+        if at is None:
+            continue
+        local = at.astimezone(NY)
+        try:
+            start = day_times(local.date(), limits)[0]
+        except CalendarError:
+            continue
+        if session(local.date()) is not None and local.time() >= start:
+            days.add(local.date())
     return sorted(days)
 
 
@@ -76,11 +93,9 @@ class Missing:
 
 def h1_close_to_close(cache: BarCache, days: Sequence[date], capital: Decimal,
                       missing: Missing) -> dict[date, Decimal]:
-    """SPY close-to-close P&L on `capital`, by trading day."""
+    """SPY close-to-close P&L on `capital`, by counted day."""
     out = {}
     for d in days:
-        if session(d) is None:
-            continue
         try:
             prev, close = cache.close(BENCHMARK, previous_session(d)), cache.close(BENCHMARK, d)
         except MissingBars as exc:
@@ -90,14 +105,10 @@ def h1_close_to_close(cache: BarCache, days: Sequence[date], capital: Decimal,
     return out
 
 
-def _at(day: date, when: time) -> datetime:
-    return datetime.combine(day, when, tzinfo=NY)
-
-
-def h1_intraday(cache: BarCache, days: Sequence[date], capital: Decimal, start: time,
-                flat_by: time, missing: Missing) -> dict[date, Decimal]:
-    """SPY from the first price at `start` to the last close before `flat_by`, on
-    `capital`, by trading day (a diagnostic)."""
+def h1_intraday(cache: BarCache, days: Sequence[date], capital: Decimal, limits: Limits,
+                missing: Missing) -> dict[date, Decimal]:
+    """SPY from the first price at the entry-window start to the flat-by exit, on
+    `capital`, by counted day (a diagnostic)."""
     out = {}
     for d in days:
         try:
@@ -105,16 +116,17 @@ def h1_intraday(cache: BarCache, days: Sequence[date], capital: Decimal, start: 
         except MissingBars as exc:
             missing.add(exc)
             continue
-        first, last = bar_at(bars, _at(d, start)), last_close_before(bars, _at(d, flat_by))
-        if first is not None and last is not None and last.ts >= first.ts:
+        first = bar_at(bars, datetime.combine(d, day_times(d, limits)[0], tzinfo=NY))
+        last = flat_by_exit(bars, d, limits, after=first.ts if first else None)
+        if first is not None and last is not None:
             out[d] = cents(capital * (last.close / first.open - 1))
     return out
 
 
-def h2_same_symbol(row: Mapping[str, Any], cache: BarCache, flat_by: time,
+def h2_same_symbol(row: Mapping[str, Any], cache: BarCache, limits: Limits,
                    fees: FeeSchedule, missing: Missing) -> Decimal | None:
-    """The trade's filled shares, bought at its fill, held to the last close before the
-    flat-by, minus the sell fees there. None without the bars."""
+    """The trade's filled shares, bought at its fill, held to the flat-by exit, minus the
+    sell fees there. None without the bars, or without an exit bar after the fill."""
     day, fill, qty = row.get("day"), row.get("fill_avg"), row.get("filled_qty")
     if not isinstance(day, date) or fill is None or not qty:
         return None
@@ -123,7 +135,7 @@ def h2_same_symbol(row: Mapping[str, Any], cache: BarCache, flat_by: time,
     except MissingBars as exc:
         missing.add(exc)
         return None
-    last = last_close_before(bars, _at(day, flat_by))
+    last = flat_by_exit(bars, day, limits, after=row.get("filled_at"))
     if last is None:
         return None
     shares = Decimal(qty)
@@ -132,8 +144,8 @@ def h2_same_symbol(row: Mapping[str, Any], cache: BarCache, flat_by: time,
 
 def trade_excursion(row: Mapping[str, Any], cache: BarCache,
                     missing: Missing) -> dict | None:
-    day, start, end = row.get("day"), row.get("filled_at"), row.get("exited_at")
-    if not isinstance(day, date) or start is None or end is None or row.get("fill_avg") is None:
+    start, end = row.get("filled_at"), row.get("exited_at")
+    if start is None or end is None or row.get("fill_avg") is None:
         return None
     try:
         bars = cache.minute(row["symbol"], start.astimezone(NY).date())
@@ -144,26 +156,32 @@ def trade_excursion(row: Mapping[str, Any], cache: BarCache,
 
 
 def report(source_entries: list[dict], closed: list[dict], cache: BarCache,
-           fees: FeeSchedule, capital: Decimal, start: time, flat_by: time,
+           fees: FeeSchedule, capital: Decimal, limits: Limits,
            *, seed: int | None = None, resamples: int | None = None) -> dict:
     """Everything the command prints, as data."""
     missing = Missing()
-    days = trading_days(source_entries)
+    days = active_days(source_entries, limits)
     trades = []
     for r in closed:
         x = trade_excursion(r, cache, missing) or {}
-        h2 = h2_same_symbol(r, cache, flat_by, fees, missing)
+        h2 = h2_same_symbol(r, cache, limits, fees, missing)
         trades.append({"day": r.get("day"), "symbol": r.get("symbol"),
                        "approved_by": r.get("approved_by"), "net_pnl": r.get("net_pnl"),
                        "mae_r": x.get("mae_r"), "mfe_r": x.get("mfe_r"), "h2_pnl": h2,
                        "vs_h2": (r["net_pnl"] - h2 if h2 is not None
-                                 and r.get("net_pnl") is not None else None)})
+                                 and r.get("net_pnl") is not None else None),
+                       "filled_at_from": r.get("filled_at_from")})
     h1 = h1_close_to_close(cache, days, capital, missing)
-    intraday = h1_intraday(cache, days, capital, start, flat_by, missing)
+    intraday = h1_intraday(cache, days, capital, limits, missing)
     agent_by_day: dict[date, Decimal] = {}
+    outside = []
     for r in closed:
-        if isinstance(r.get("day"), date) and r.get("net_pnl") is not None:
-            agent_by_day[r["day"]] = agent_by_day.get(r["day"], Decimal(0)) + r["net_pnl"]
+        if not isinstance(r.get("day"), date) or r.get("net_pnl") is None:
+            continue
+        if r["day"] not in days:
+            outside.append(r)
+            continue
+        agent_by_day[r["day"]] = agent_by_day.get(r["day"], Decimal(0)) + r["net_pnl"]
     scored_days = [d for d in days if d in h1]
     kw = {k: v for k, v in (("seed", seed), ("resamples", resamples)) if v is not None}
     diff = summarize(daily_differences(agent_by_day, h1, scored_days), **kw)
@@ -179,6 +197,8 @@ def report(source_entries: list[dict], closed: list[dict], cache: BarCache,
                         "intervals": [asdict(i) for i in diff.intervals]},
         "h2_total": sum((t["h2_pnl"] for t in trades if t["h2_pnl"] is not None),
                         Decimal("0.00")),
+        "outside_days": {"trades": len(outside),
+                         "net_pnl": sum((r["net_pnl"] for r in outside), Decimal("0.00"))},
         "missing": sorted(missing.items),
     }
 
@@ -199,15 +219,19 @@ def render(rep: Mapping[str, Any]) -> str:
     ci = "; ".join(f"{int(i['level'] * 100)}% [{i['low']}, {i['high']}]"
                    for i in dv["intervals"])
     lines += [
-        f"Trading days {len(rep['days'])} (SPY scored on {rep['h1_days']}), capital "
+        f"Counted days {len(rep['days'])} (SPY scored on {rep['h1_days']}), capital "
         f"{rep['capital']}:",
         f"  agent net P&L {rep['agent_total']} vs H1 SPY close-to-close {rep['h1_total']} "
-        "(decision 2: the benchmark that binds)",
+        "(decision 2: the benchmark that binds; price return, no dividends)",
         f"  mean daily difference (agent - H1) {c(dv['mean'])} over {dv['n']} days"
         + (f", {ci}" if ci else ""),
-        f"  H1 intraday, 09:45 to the flat-by (diagnostic): {rep['h1_intraday_total']}",
+        f"  H1 intraday, entry-window start to the flat-by (diagnostic): "
+        f"{rep['h1_intraday_total']}",
         f"  H2 total over the closed trades: {rep['h2_total']}",
     ]
+    if rep["outside_days"]["trades"]:
+        lines.append(f"  left out: {rep['outside_days']['trades']} agent trades (net "
+                     f"{rep['outside_days']['net_pnl']}) on days that do not count")
     if rep["missing"]:
         lines.append(f"Missing from the bar cache: {len(rep['missing'])} files (those trades "
                      "and days are left out). Fetch with python -m evals.bars --fetch.")
@@ -243,7 +267,7 @@ def main(argv: list[str] | None = None) -> int:
         source = load(args.journal, args.records)
         ledger = build(source, fees)
         rep = report(source.entries, ledger.closed, BarCache(args.cache, args.feed), fees,
-                     capital, limits.entry_start, limits.flat_by)
+                     capital, limits)
         if args.json:
             write_text(args.json, to_json(rep))
     except EvalsError as exc:

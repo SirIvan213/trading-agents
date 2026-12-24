@@ -11,15 +11,18 @@ fetched and found empty is stored as an empty list, so it is not fetched again.
 from __future__ import annotations
 
 import json
+import os
 import re
+import tempfile
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from evals.source import REPO, EvalsError, aware, dec, write_text
-from tools.market_calendar import CalendarError, session_hours
+from evals.source import REPO, EvalsError, _inside, aware, check_output, dec
+from tools.config import Limits
+from tools.market_calendar import CalendarError, day_times, session_hours
 
 NY = ZoneInfo("America/New_York")
 DEFAULT_CACHE = REPO / "evals" / "cache"
@@ -27,6 +30,9 @@ MINUTE, DAILY = "1Min", "1Day"
 TIMEFRAMES = (MINUTE, DAILY)
 FEEDS = ("sip", "iex")
 SYMBOL = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
+# names Windows maps to devices, whatever the extension: never a cache folder
+RESERVED = frozenset({"CON", "PRN", "AUX", "NUL", *(f"COM{n}" for n in range(1, 10)),
+                      *(f"LPT{n}" for n in range(1, 10))})
 ONE_MINUTE = timedelta(minutes=1)
 
 
@@ -69,9 +75,24 @@ def parse(raw: object) -> list[Bar]:
 
 
 def check_symbol(symbol: object) -> str:
-    if not isinstance(symbol, str) or not SYMBOL.match(symbol.strip().upper()):
+    """The symbol as a cache folder name. Refused: anything but letters, digits, '.' and
+    '-'; a trailing '.' or '-' (Windows strips a trailing dot, so BRK. would share BRK's
+    folder); a Windows device name (CON, PRN, AUX, NUL, COM1-9, LPT1-9)."""
+    text = symbol.strip().upper() if isinstance(symbol, str) else ""
+    if (not SYMBOL.match(text) or text.endswith((".", "-"))
+            or text.split(".")[0] in RESERVED):
         raise EvalsError(f"not a symbol the cache can hold: {str(symbol)[:16]!r}")
-    return symbol.strip().upper()
+    return text
+
+
+def check_cache_root(root: Path) -> Path:
+    """The cache folder, unless it is inside this repo anywhere but evals/cache (which is
+    git-ignored): real market-data replies are never written where git could commit them."""
+    root = Path(root)
+    if _inside(root, REPO) and not _inside(root, DEFAULT_CACHE):
+        raise EvalsError("refused: a bar cache inside the repo must be under evals/cache "
+                         "(git-ignored)")
+    return check_output(root)
 
 
 def session(day: date) -> tuple[datetime, datetime] | None:
@@ -102,7 +123,7 @@ class BarCache:
     def __init__(self, root: Path = DEFAULT_CACHE, feed: str = "sip") -> None:
         if feed not in FEEDS:
             raise EvalsError(f"feed must be one of {', '.join(FEEDS)}")
-        self.root, self.feed = Path(root), feed
+        self.root, self.feed = check_cache_root(root), feed
 
     def path(self, timeframe: str, symbol: str, day: date) -> Path:
         if timeframe not in TIMEFRAMES:
@@ -114,8 +135,19 @@ class BarCache:
         return self.path(timeframe, symbol, day).is_file()
 
     def save(self, timeframe: str, symbol: str, day: date, raw: list) -> None:
+        """Write one day's bars atomically (a temporary file, then os.replace), so a cut-off
+        write never leaves a file that reads as present."""
         parse(raw)  # never cache what cannot be read back
-        write_text(self.path(timeframe, symbol, day), json.dumps(raw) + "\n")
+        path = check_output(self.path(timeframe, symbol, day))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(raw) + "\n")
+            os.replace(tmp, path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
 
     def _load(self, timeframe: str, symbol: str, day: date) -> list[Bar]:
         path = self.path(timeframe, symbol, day)
@@ -136,10 +168,10 @@ class BarCache:
         return [b for b in self._load(MINUTE, symbol, day) if hours[0] <= b.ts < hours[1]]
 
     def close(self, symbol: str, day: date) -> Decimal:
-        """The day's daily close. EvalsError when the cached day has no bar."""
+        """The day's daily close. MissingBars when the cache has no bar for it."""
         bars = self._load(DAILY, symbol, day)
         if not bars:
-            raise EvalsError(f"no daily bar for {symbol} on {day.isoformat()}")
+            raise MissingBars(check_symbol(symbol), day, DAILY)
         return bars[-1].close
 
 
@@ -157,3 +189,24 @@ def last_close_before(bars: list[Bar], when: datetime) -> Bar | None:
 def bar_at(bars: list[Bar], when: datetime) -> Bar | None:
     """The first bar starting at or after `when` (its open is the first price from then)."""
     return next((b for b in bars if b.ts >= when), None)
+
+
+def flat_by_time(day: date, limits: Limits) -> datetime:
+    """The day's flat-by as an aware New York time: the configured one, or 12:55 on an
+    early close (tools.market_calendar.day_times)."""
+    try:
+        return datetime.combine(day, day_times(day, limits)[2], tzinfo=NY)
+    except CalendarError:
+        raise EvalsError(f"the market calendar does not cover {day.isoformat()}") from None
+
+
+def flat_by_exit(bars: list[Bar], day: date, limits: Limits,
+                 after: datetime | None = None) -> Bar | None:
+    """The bar a position held to the flat-by exits on: the flat-by bar (the one starting at
+    the flat-by, when the flatten job sells at market), else the last bar ending before it.
+    Its close is the exit price. None when there is none, or it is not after `after`."""
+    at = flat_by_time(day, limits)
+    bar = next((b for b in bars if b.ts == at), None) or last_close_before(bars, at)
+    if bar is None or (after is not None and bar.ts + ONE_MINUTE <= after):
+        return None
+    return bar

@@ -6,7 +6,9 @@ From the 1-minute bars between the entry fill and the exit:
 Risk per share is the plan's (entry - stop), as in the ledger's R. A bar covers
 [its start, its start + 1 min), so the window holds every bar that overlaps [fill time,
 exit time]. The first and last bars are whole bars: they may hold prices from before the fill
-or after the exit, so MAE and MFE can only overstate, never miss, an excursion.
+or after the exit, so with the broker's fill time MAE and MFE can only overstate, never
+miss, an excursion. When the ledger has only the journal's receipt time for the fill (its
+row says filled_at_from "journal"), the window may start late and miss the first moments.
 """
 from __future__ import annotations
 

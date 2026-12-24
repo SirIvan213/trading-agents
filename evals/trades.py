@@ -222,8 +222,8 @@ def closed_row(o: OrderState, approved: Mapping[str, Any], events: list[dict],
     fill_days = [d for _, _, d, _ in fills or [] if d is not None]
     # the broker's times when recorded, else the journal's receipt times (MAE / MFE window)
     entry_fills = [e for e in events if e.get("status") in ("partially_filled", "filled")]
-    filled_at = (aware(entry_fills[0].get("broker_filled_at"))
-                 or aware(entry_fills[0].get("at"))) if entry_fills else None
+    broker_fill = aware(entry_fills[0].get("broker_filled_at")) if entry_fills else None
+    filled_at = broker_fill or (aware(entry_fills[0].get("at")) if entry_fills else None)
     exit_times = [t for x in (close.get("exits") or []) if isinstance(x, Mapping)
                   and (t := aware(x.get("at"))) is not None]
     exited_at = max(exit_times) if exit_times else o.last_at
@@ -256,6 +256,8 @@ def closed_row(o: OrderState, approved: Mapping[str, Any], events: list[dict],
         "client_order_id": o.client_order_id, "approved_at": approved_at,
         "approved_by": approved.get("approved_by") or "ivan",  # Phase 4 entries: a human
         "closed_at": o.last_at, "filled_at": filled_at, "exited_at": exited_at,
+        # "broker": the broker's fill time; "journal": the receipt time, which can be later
+        "filled_at_from": ("broker" if broker_fill else "journal" if filled_at else None),
         "closed_by": o.closed_by, "filled_qty": o.filled_qty, **f,
         "limit_price": dec(sending.get("limit_price")), "fill_avg": o.avg_price,
         "planned_risk": planned, "realized_pnl": pnl, "fees": fee, "net_pnl": net,

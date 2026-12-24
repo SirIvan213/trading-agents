@@ -37,11 +37,11 @@ DENY = (
 )
 NETWORK = ("urllib.request", "http.client", "socket", "ssl", "requests", "httpx", "urllib3",
            "aiohttp", "websockets", "tools.http")
-# module -> the network modules it may reach. evals.bars alone: it fetches Alpaca's flat-fee
-# bars (rule 6) into the cache. Nothing else may import evals.bars (that would be flagged).
-NETWORK_ALLOWED: dict[str, tuple[str, ...]] = {
-    "evals.bars": ("tools.http", "urllib.request", "http.client", "socket", "ssl"),
-}
+# module -> the ONE project module through which it may reach the network. evals.bars alone:
+# it fetches Alpaca's flat-fee bars (rule 6) through tools.bars.fetch_bars. A network client
+# reached any other way (tools.earnings, tools.news, pipeline.events: paid or capped sources)
+# is still flagged, and so is any module that imports evals.bars.
+NETWORK_ALLOWED: dict[str, tuple[str, ...]] = {"evals.bars": ("tools.bars",)}
 DYNAMIC = ("exec", "eval", "compile", "__import__", "import_module", "run_module",
            "run_path")
 # modules that launch processes or load code by name: refused in evals/ itself
@@ -116,25 +116,31 @@ def launchers(source: str) -> list[str]:
 
 def violations(source: str, package: str, module: str = "", root: Path = REPO) -> list[str]:
     """Why a module of `package` breaks the boundary: a chain like "evals.x -> pipeline.y ->
-    tools.broker", a network import, or dynamic code."""
+    tools.broker", a network import, or dynamic code. A module is visited once per kind of
+    path: through `module`'s network gateway (NETWORK_ALLOWED), or not; a network client is
+    allowed only on a path through the gateway."""
     mods, bad = imports_of(source, package, root)
     bad += launchers(source)
-    allowed_net = NETWORK_ALLOWED.get(module, ())
-    seen: dict[str, str | None] = {}
-    queue: list[tuple[str, str | None]] = [(m, None) for m in mods]
+    gateways = NETWORK_ALLOWED.get(module, ())
+    Key = tuple[str, bool]  # (module, reached through the gateway)
+    seen: dict[Key, Key | None] = {}
+    queue: list[tuple[str, Key | None]] = [(m, None) for m in mods]
     while queue:
         mod, via = queue.pop(0)
         parts = mod.split(".")
         for m in (".".join(parts[:i]) for i in range(1, len(parts) + 1)):
-            if m in seen:
+            gated = _matches(m, gateways) or (via is not None and via[1])
+            key = (m, gated)
+            if key in seen:
                 continue
-            seen[m] = via
-            network = _matches(m, NETWORK) and not _matches(m, allowed_net)
+            seen[key] = via
+            network = _matches(m, NETWORK) and not gated
             if _matches(m, DENY) or network:
-                chain = [m]
+                chain: list[Key] = [key]
                 while seen.get(chain[-1]):
                     chain.append(seen[chain[-1]])  # type: ignore[arg-type]
-                bad.append(" -> ".join(reversed(chain)) + (" (network)" if network else ""))
+                bad.append(" -> ".join(k[0] for k in reversed(chain))
+                           + (" (network)" if network else ""))
                 break
             if m.split(".")[0] not in PROJECT:
                 continue
@@ -142,8 +148,8 @@ def violations(source: str, package: str, module: str = "", root: Path = REPO) -
             if f is not None:
                 sub, dyn = imports_of(f.read_text(encoding="utf-8"), _package_of(f, root),
                                       root)
-                bad += [f"{m}: {d}" for d in dyn]
-                queue += [(s, m) for s in sub]
+                bad += [f"{m}: {d}" for d in dyn if f"{m}: {d}" not in bad]
+                queue += [(s, key) for s in sub]
     return bad
 
 
@@ -172,9 +178,10 @@ def test_importing_an_evals_module_loads_no_denied_module(module):
     out = subprocess.run([sys.executable, "-c", code, module], cwd=REPO, capture_output=True,
                          text=True, timeout=120, check=True).stdout
     loaded = json.loads(out)
-    allowed = NETWORK_ALLOWED.get(module, ())
+    # the static test above proves which path a gateway module's network clients come by
+    gateway = bool(NETWORK_ALLOWED.get(module))
     assert [m for m in loaded if _matches(m, DENY)
-            or (_matches(m, NETWORK) and not _matches(m, allowed))] == []
+            or (_matches(m, NETWORK) and not gateway)] == []
 
 
 # ---- the checker itself, on a fake tree ----------------------------------------------
@@ -225,6 +232,16 @@ def test_the_checker_follows_network_imports_and_dynamic_code_transitively(tmp_p
         "tools.y: __import__() (dynamic code)"]
 
 
-def test_only_evals_bars_reaches_the_network():
-    assert set(NETWORK_ALLOWED) == {"evals.bars"}
+def test_only_evals_bars_reaches_the_network_and_only_through_tools_bars(tmp_path):
+    assert NETWORK_ALLOWED == {"evals.bars": ("tools.bars",)}
     assert violations("import evals.bars", "evals", "evals.benchmarks")
+    for rel, text in {"evals/__init__.py": "", "tools/__init__.py": "",
+                      "tools/bars.py": "import tools.http\n",
+                      "tools/news.py": "import tools.http\n",
+                      "tools/http.py": "import urllib.request\n"}.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text, encoding="utf-8")
+    assert violations("import tools.bars\n", "evals", "evals.bars", root=tmp_path) == []
+    assert violations("import tools.bars\nimport tools.news\n", "evals", "evals.bars",
+                      root=tmp_path) == ["tools.news -> tools.http (network)"]
+    assert violations("import urllib.request\n", "evals", "evals.bars", root=tmp_path)
