@@ -36,3 +36,4 @@ raw.json
 
 # evals/ reports (Phase 6): local output, never committed
 evals/out/
+evals/cache/

@@ -8,8 +8,8 @@ Two checks over every module in evals/:
   2. at run time, importing the module in a fresh interpreter loads none of the denied
      modules and no network client.
 The network: no evals module reaches a network client, directly or through another module.
-The bars tool (a later PR) is the one planned exception and must be listed in
-NETWORK_ALLOWED explicitly.
+evals.bars (the Alpaca bars fetcher, #334 PR 3) is the one exception, listed in
+NETWORK_ALLOWED; a module that imports it is flagged.
 """
 from __future__ import annotations
 
@@ -37,7 +37,11 @@ DENY = (
 )
 NETWORK = ("urllib.request", "http.client", "socket", "ssl", "requests", "httpx", "urllib3",
            "aiohttp", "websockets", "tools.http")
-NETWORK_ALLOWED: dict[str, tuple[str, ...]] = {}  # module -> network modules it may import
+# module -> the network modules it may reach. evals.bars alone: it fetches Alpaca's flat-fee
+# bars (rule 6) into the cache. Nothing else may import evals.bars (that would be flagged).
+NETWORK_ALLOWED: dict[str, tuple[str, ...]] = {
+    "evals.bars": ("tools.http", "urllib.request", "http.client", "socket", "ssl"),
+}
 DYNAMIC = ("exec", "eval", "compile", "__import__", "import_module", "run_module",
            "run_path")
 # modules that launch processes or load code by name: refused in evals/ itself
@@ -219,3 +223,8 @@ def test_the_checker_follows_network_imports_and_dynamic_code_transitively(tmp_p
         "tools.x -> tools.http (network)"]
     assert violations("import tools.y\n", "evals", root=tmp_path) == [
         "tools.y: __import__() (dynamic code)"]
+
+
+def test_only_evals_bars_reaches_the_network():
+    assert set(NETWORK_ALLOWED) == {"evals.bars"}
+    assert violations("import evals.bars", "evals", "evals.benchmarks")

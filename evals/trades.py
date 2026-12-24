@@ -220,6 +220,13 @@ def closed_row(o: OrderState, approved: Mapping[str, Any], events: list[dict],
     approved_at = aware(approved.get("approved_at"))
     fills = exit_fills(close.get("exits"))
     fill_days = [d for _, _, d, _ in fills or [] if d is not None]
+    # the broker's times when recorded, else the journal's receipt times (MAE / MFE window)
+    entry_fills = [e for e in events if e.get("status") in ("partially_filled", "filled")]
+    filled_at = (aware(entry_fills[0].get("broker_filled_at"))
+                 or aware(entry_fills[0].get("at"))) if entry_fills else None
+    exit_times = [t for x in (close.get("exits") or []) if isinstance(x, Mapping)
+                  and (t := aware(x.get("at"))) is not None]
+    exited_at = max(exit_times) if exit_times else o.last_at
     # the trade's day: its last exit fill's (the broker's time), else the close's receipt
     day = max(fill_days) if fill_days else (ny_day(o.last_at) or ny_day(approved_at))
     rps = f["risk_per_share"]
@@ -248,7 +255,8 @@ def closed_row(o: OrderState, approved: Mapping[str, Any], events: list[dict],
         "day": day, "symbol": o.symbol, "run_id": o.run_id, "plan_id": o.plan_id,
         "client_order_id": o.client_order_id, "approved_at": approved_at,
         "approved_by": approved.get("approved_by") or "ivan",  # Phase 4 entries: a human
-        "closed_at": o.last_at, "closed_by": o.closed_by, "filled_qty": o.filled_qty, **f,
+        "closed_at": o.last_at, "filled_at": filled_at, "exited_at": exited_at,
+        "closed_by": o.closed_by, "filled_qty": o.filled_qty, **f,
         "limit_price": dec(sending.get("limit_price")), "fill_avg": o.avg_price,
         "planned_risk": planned, "realized_pnl": pnl, "fees": fee, "net_pnl": net,
         "r_gross": ratio(pnl, planned) if pnl is not None else None,
