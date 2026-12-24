@@ -1,0 +1,16 @@
+{
+  "_comment": "Phase 6 (#334): costs for evals/ only. Copy to config/evals.json (git-ignored) to change a value; without it, evals reads this file and says so. Nothing on the trading path reads it. Each rate applies from its 'from' date (New York trade date) until the next entry's.",
+  "fees": {
+    "as_of": "2026-12-23",
+    "sec_section31": [
+      {"from": "2025-05-14", "per_million": "0.00",
+       "source": "SEC Fee Rate Advisory: $0.00 per million through charge date 2026-04-03"},
+      {"from": "2026-04-04", "per_million": "20.60",
+       "source": "SEC Fee Rate Advisory 2026-2 (order 34-104909): fiscal year 2026"}
+    ],
+    "finra_taf": [
+      {"from": "2026-01-01", "per_share": "0.000195", "max_per_trade": "9.79",
+       "source": "FINRA By-Laws Schedule A, Section 1: 2026 rate. FINRA proposed a pause for 2026-10-01 to 2026-12-31 (SR-FINRA-2026-020/021); not applied here until confirmed, which overstates costs if it was approved"}
+    ]
+  }
+}

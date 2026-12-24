@@ -33,3 +33,6 @@ ui/web/dist/
 # (tests/fixtures/broker/ holds the anonymized ones)
 probe.json
 raw.json
+
+# evals/ reports (Phase 6): local output, never committed
+evals/out/

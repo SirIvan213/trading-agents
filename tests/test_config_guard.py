@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+import evals.costs as evals_costs
 import pipeline.budget as budget
 import pipeline.scan_replay as scan_replay
 import pipeline.universe_check as universe_check
@@ -21,8 +22,9 @@ def test_default_paths_point_away_from_the_real_config_folder():
     assert budget.CONFIG_PATH == run_day
     assert scan_replay.CONFIG_PATH == run_day and universe_check.CONFIG_PATH == run_day
     assert Paths.default().config_dir == guard.EXAMPLE_CONFIG_DIR
+    assert evals_costs.CONFIG_DIR == guard.EXAMPLE_CONFIG_DIR  # #334: the evals fee rates
     assert sorted(p.name for p in guard.EXAMPLE_CONFIG_DIR.iterdir()) == [
-        "limits.example.json", "run_day.example.json"]
+        "evals.example.json", "limits.example.json", "run_day.example.json"]
 
 
 def test_no_project_module_still_holds_a_real_config_path():

@@ -1,11 +1,12 @@
-"""No test may read (or write) this machine's config/limits.json or config/run_day.json (#288).
+"""No test may read (or write) this machine's config/limits.json, config/run_day.json or
+config/evals.json (#288; evals.json: #334).
 
 Both files are git-ignored and exist only on a developer's PC, so a test that reads them can
 pass there and fail in CI, or change its meaning with a local edit (approval_mode,
 trading_enabled). Two layers, imported by tests/conftest.py and ui/tests/conftest.py:
 
   - redirect: every default config path points at a temporary folder holding ONLY copies of the
-    two example files, so load_limits() reads the example limits and load_run_day_config()
+    example files, so load_limits() reads the example limits and load_run_day_config()
     finds no run_day.json, as in CI. A test that needs another config writes its own;
   - the emergency STOP file (config/STOP, #298 PR 2) is a fresh temporary path per test;
   - tripwire: opening one of the two real files raises, and the test fails at teardown even
@@ -25,16 +26,17 @@ from pathlib import Path
 
 import pytest
 
-import pipeline.budget  # noqa: F401 - loaded first, so it is always redirected
+import evals.costs  # noqa: F401 - loaded first, so it is always redirected (#334)
+import pipeline.budget  # noqa: F401 - likewise
 import tools.config  # noqa: F401 - likewise
 
 REAL_CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
-LOCAL_NAMES = ("limits.json", "run_day.json")
+LOCAL_NAMES = ("limits.json", "run_day.json", "evals.json")
 _FORBIDDEN = frozenset(os.path.normcase(str(REAL_CONFIG_DIR / n)) for n in LOCAL_NAMES)
 
 EXAMPLE_CONFIG_DIR = Path(tempfile.mkdtemp(prefix="trading-agents-test-config-"))
 atexit.register(shutil.rmtree, EXAMPLE_CONFIG_DIR, ignore_errors=True)
-for _name in ("limits.example.json", "run_day.example.json"):
+for _name in ("limits.example.json", "run_day.example.json", "evals.example.json"):
     shutil.copyfile(REAL_CONFIG_DIR / _name, EXAMPLE_CONFIG_DIR / _name)
 
 # Every module-level name that holds a default config location. Some are imported by value
@@ -46,6 +48,7 @@ _REDIRECTS = (
     ("pipeline.scan_replay", "CONFIG_PATH", EXAMPLE_CONFIG_DIR / "run_day.json"),
     ("pipeline.universe_check", "CONFIG_PATH", EXAMPLE_CONFIG_DIR / "run_day.json"),
     ("ui.api.paths", "CONFIG_DIR", EXAMPLE_CONFIG_DIR),
+    ("evals.costs", "CONFIG_DIR", EXAMPLE_CONFIG_DIR),
 )
 
 violations: list[str] = []
