@@ -1,0 +1,123 @@
+"""Trading costs for scoring (#334 section 2): the SEC Section 31 fee and FINRA's Trading
+Activity Fee on sells. Alpaca charges no commission. Rates come from config (evals.json, or
+the committed evals.example.json, with the source and as-of date of each), never from code.
+
+Each fee is rounded UP to the cent, per sell (each exit fill), so a cost is never
+understated. Display and scoring only: nothing on the trading path reads this.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from datetime import date
+from decimal import ROUND_CEILING, Decimal
+from pathlib import Path
+
+from evals.source import REPO, EvalsError, dec
+
+CONFIG_DIR = REPO / "config"
+CONFIG_NAME = "evals.json"
+EXAMPLE_NAME = "evals.example.json"
+CENT = Decimal("0.01")
+MILLION = Decimal(1_000_000)
+
+
+def up_to_cent(value: Decimal) -> Decimal:
+    return value.quantize(CENT, rounding=ROUND_CEILING)
+
+
+@dataclass(frozen=True)
+class SecRate:
+    start: date
+    per_million: Decimal
+
+
+@dataclass(frozen=True)
+class TafRate:
+    start: date
+    per_share: Decimal
+    max_per_trade: Decimal
+
+
+@dataclass(frozen=True)
+class FeeSchedule:
+    as_of: str
+    sec: tuple[SecRate, ...]
+    taf: tuple[TafRate, ...]
+
+    def _at(self, rates: tuple, day: date, what: str):  # noqa: ANN202
+        found = [r for r in rates if r.start <= day]
+        if not found:
+            raise EvalsError(f"the config has no {what} rate for {day.isoformat()}")
+        return found[-1]
+
+    def sell_fees(self, day: date, qty: Decimal, avg_price: Decimal) -> Decimal:
+        """SEC fee + FINRA TAF for one sell of `qty` shares at `avg_price` on `day`."""
+        sec = self._at(self.sec, day, "SEC Section 31")
+        taf = self._at(self.taf, day, "FINRA TAF")
+        sec_fee = up_to_cent(qty * avg_price * sec.per_million / MILLION)
+        taf_fee = min(up_to_cent(qty * taf.per_share), taf.max_per_trade)
+        return sec_fee + taf_fee
+
+
+def _rate(value: object, what: str) -> Decimal:
+    d = dec(value)
+    if d is None or d < 0:
+        raise EvalsError(f"{what} must be a number at or above 0")
+    return d
+
+
+def _start(row: dict, what: str) -> date:
+    try:
+        return date.fromisoformat(str(row.get("from")))
+    except ValueError:
+        raise EvalsError(f"{what} needs a 'from' date (YYYY-MM-DD)") from None
+
+
+def parse_fees(config: dict) -> FeeSchedule:
+    """The fee schedule in a parsed evals config. Raises EvalsError when it is incomplete."""
+    fees = config.get("fees") if isinstance(config, dict) else None
+    if not isinstance(fees, dict):
+        raise EvalsError("the evals config has no 'fees'")
+    sec_rows, taf_rows = fees.get("sec_section31"), fees.get("finra_taf")
+    if not isinstance(sec_rows, list) or not sec_rows or not isinstance(taf_rows, list) \
+            or not taf_rows or not all(isinstance(r, dict) for r in sec_rows + taf_rows):
+        raise EvalsError("the evals config needs 'sec_section31' and 'finra_taf' rate lists")
+    sec = tuple(sorted((SecRate(_start(r, "sec_section31"),
+                                _rate(r.get("per_million"), "per_million"))
+                        for r in sec_rows), key=lambda r: r.start))
+    taf = tuple(sorted((TafRate(_start(r, "finra_taf"), _rate(r.get("per_share"), "per_share"),
+                                _rate(r.get("max_per_trade"), "max_per_trade"))
+                        for r in taf_rows), key=lambda r: r.start))
+    if len({r.start for r in sec}) != len(sec) or len({r.start for r in taf}) != len(taf):
+        raise EvalsError("two fee rates start on the same date")
+    return FeeSchedule(str(fees.get("as_of") or "unknown"), sec, taf)
+
+
+def config_path(path: Path | None = None) -> tuple[Path, str | None]:
+    """The evals config to read and a note when it is the committed example."""
+    if path is not None:
+        return Path(path), None
+    local = CONFIG_DIR / CONFIG_NAME
+    if local.is_file():
+        return local, None
+    return CONFIG_DIR / EXAMPLE_NAME, (f"costs from config/{EXAMPLE_NAME} (no config/"
+                                        f"{CONFIG_NAME})")
+
+
+def read_config(path: Path | None = None) -> tuple[dict, str | None]:
+    where, note = config_path(path)
+    try:
+        return json.loads(Path(where).read_text(encoding="utf-8")), note
+    except FileNotFoundError:
+        raise EvalsError(f"no evals config at {where}") from None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise EvalsError(f"the evals config cannot be read ({type(exc).__name__})") from None
+
+
+def load_fees(path: Path | None = None) -> tuple[FeeSchedule, str | None]:
+    config, note = read_config(path)
+    fees = parse_fees(config)
+    if note:
+        note += f", fee rates as of {fees.as_of}"
+    return fees, note
