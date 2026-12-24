@@ -12,12 +12,16 @@ Per closed trade:
   - risk per share = the order's plan entry - its stop; planned risk = filled shares x that;
   - R (gross) = realized P&L / planned risk; R (net) = (realized P&L - sell fees) / planned
     risk, the measure decision 4 on #334 uses ("R from the actual fills, after fees");
-  - net P&L vs the sized max_loss, and a flag when a trade lost more than max_loss;
+  - net P&L vs the sized max_loss, and a flag when the realized loss (before fees, which
+    max_loss does not cover) is larger than max_loss. After a partial fill, max_loss_filled
+    is the filled shares' share of it;
   - entry slippage = fill average - plan entry, per share and as a share of the order's
     slippage allowance (above 1 should be impossible: the reconciler blocks it);
   - stop slippage = stop price - the stop leg's fill average (above 0: filled below the stop);
   - context: approved_by, setup, the chosen multiple (the plan's reward_to_risk) and the
-    suggested one, extended, atr_5m_provisional, minutes after the open, closed_by, tokens.
+    suggested one, extended, atr_5m_provisional, minutes from the open to the approval,
+    closed_by, tokens (each model call counted once, as the daily token cap counts it).
+Sell fees use the rate of each exit fill's own New York day (the broker's fill time).
 Not-taken tickets (declined, timed out, refused by auto_paper's re-read) are listed with their
 order. What they would have made needs bars: a later PR scores them.
 """
@@ -57,7 +61,8 @@ DECLINED = "declined"
 
 COLUMNS = ["day", "symbol", "run_id", "approved_by", "setup", "closed_by", "qty", "filled_qty",
            "plan_entry", "stop", "target", "allowance", "limit_price", "fill_avg",
-           "risk_per_share", "planned_risk", "max_loss", "realized_pnl", "fees", "net_pnl",
+           "risk_per_share", "planned_risk", "max_loss", "max_loss_filled", "realized_pnl",
+           "fees", "net_pnl",
            "r_gross", "r_net", "net_vs_max_loss", "beyond_max_loss", "entry_slippage",
            "entry_slippage_vs_allowance", "stop_slippage", "chosen_multiple",
            "suggested_multiple", "extended", "atr_5m_provisional", "minutes_after_open",
@@ -77,27 +82,46 @@ def ny_day(when: datetime | None) -> date | None:
     return when.astimezone(NY).date() if when is not None else None
 
 
+def _count(usage: object, kind: str) -> int:
+    v = usage.get(kind) if isinstance(usage, Mapping) else None
+    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
+
+
+def call_tokens(call: Mapping[str, Any]) -> int:
+    """One model call's tokens, by the rule of agents.schemas.CallRecord.billed_usage (the
+    daily cap's): with `iterations`, each kind is the larger of the iterations' sum and the
+    top-level usage (a declined fallback hop counts); without, the top-level usage. Copied,
+    not imported: evals never imports agents (tests/test_evals_boundary.py)."""
+    top = call.get("usage")
+    iterations = [i.get("usage") for i in call.get("iterations") or []
+                  if isinstance(i, Mapping)]
+    if not iterations:
+        return sum(_count(top, k) for k in TOKEN_KINDS)
+    return sum(max(sum(_count(u, k) for u in iterations), _count(top, k))
+               for k in TOKEN_KINDS)
+
+
 def record_tokens(record: Mapping[str, Any] | None) -> int | None:
-    """Every token a decision used (input, output, cache writes and reads), summed over the
-    usage of every model call in its record, retries included. None without a record."""
+    """Every token a decision used (input, output, cache writes and reads): each model call
+    in its record (`calls` lists, retries included) counted once by call_tokens. None
+    without a record."""
     if not isinstance(record, Mapping):
         return None
     total = 0
 
-    def walk(x: object, in_calls: bool) -> None:
+    def walk(x: object) -> None:
         nonlocal total
         if isinstance(x, Mapping):
-            usage = x.get("usage")
-            if in_calls and isinstance(usage, Mapping):
-                total += sum(v for k in TOKEN_KINDS
-                             if isinstance(v := usage.get(k), int) and not isinstance(v, bool))
             for k, v in x.items():
-                walk(v, k == "calls" or (in_calls and k != "usage"))
+                if k == "calls" and isinstance(v, list):
+                    total += sum(call_tokens(c) for c in v if isinstance(c, Mapping))
+                else:
+                    walk(v)
         elif isinstance(x, list):
             for v in x:
-                walk(v, in_calls)
+                walk(v)
 
-    walk(record, False)
+    walk(record)
     return total
 
 
@@ -116,6 +140,8 @@ def plan_context(record: Mapping[str, Any] | None, plan_id: object) -> dict[str,
 
 
 def minutes_after_open(when: datetime | None) -> int | None:
+    """Whole minutes from 09:30 New York to `when` (the ledger passes the approval time: the
+    moment the entry was decided)."""
     if when is None:
         return None
     local = when.astimezone(NY)
@@ -152,27 +178,37 @@ def _cid(entry: Mapping[str, Any]) -> str | None:
         return None
 
 
-def _fees(o: OrderState, exits: object, fees: FeeSchedule, day: date,
-          notes: list[str]) -> Decimal | None:
-    """The sells' fees: one per recorded exit fill. Without readable exits they are
-    estimated as one sell of the filled shares at the price the realized P&L implies."""
+def exit_fills(exits: object) -> list[tuple[Decimal, Decimal, date | None, object]] | None:
+    """The closed entry's exit fills as (qty, avg, New York day of the broker's fill time,
+    by); [] when none are recorded, None when one is malformed."""
+    if not isinstance(exits, list):
+        return []
     rows = []
-    if isinstance(exits, list) and exits:
-        for x in exits:
-            q = dec(x.get("qty")) if isinstance(x, Mapping) else None
-            a = dec(x.get("avg")) if isinstance(x, Mapping) else None
-            if q is None or a is None or q <= 0 or a <= 0:
-                rows = []
-                break
-            rows.append((q, a))
+    for x in exits:
+        q = dec(x.get("qty")) if isinstance(x, Mapping) else None
+        a = dec(x.get("avg")) if isinstance(x, Mapping) else None
+        if q is None or a is None or q <= 0 or a <= 0:
+            return None
+        rows.append((q, a, ny_day(aware(x.get("at"))), x.get("by")))
+    return rows
+
+
+def _fees(o: OrderState, fills: list | None, fees: FeeSchedule, day: date,
+          notes: list[str]) -> Decimal | None:
+    """The sells' fees: one per exit fill, at the rate of its own fill day (`day`, the
+    close's, when the fill has no time). Without usable exits they are estimated as one sell
+    of the filled shares at the price the realized P&L implies."""
+    rows = [(q, a, d or day) for q, a, d, _ in fills or []]
     if not rows:
         if o.avg_price is None or o.realized_pnl is None or o.filled_qty < 1:
-            notes.append("fees unknown (no exits recorded)")
+            notes.append("fees unknown (no usable exits recorded)")
             return None
         q = Decimal(o.filled_qty)
-        rows = [(q, o.avg_price + o.realized_pnl / q)]
-        notes.append("fees estimated from the realized P&L (no exits recorded)")
-    return sum((fees.sell_fees(day, q, a) for q, a in rows), Decimal(0))
+        rows = [(q, o.avg_price + o.realized_pnl / q, day)]
+        notes.append("fees estimated from the realized P&L ("
+                     + ("an exit fill is malformed" if fills is None else "no exits recorded")
+                     + ")")
+    return sum((fees.sell_fees(d, q, a) for q, a, d in rows), Decimal(0))
 
 
 def closed_row(o: OrderState, approved: Mapping[str, Any], events: list[dict],
@@ -182,23 +218,32 @@ def closed_row(o: OrderState, approved: Mapping[str, Any], events: list[dict],
     close = next((e for e in reversed(events) if e.get("status") == CLOSED), {})
     sending = next((e for e in events if e.get("status") == "submitting"), {})
     approved_at = aware(approved.get("approved_at"))
-    day = ny_day(o.last_at) or ny_day(approved_at)
+    fills = exit_fills(close.get("exits"))
+    fill_days = [d for _, _, d, _ in fills or [] if d is not None]
+    # the trade's day: its last exit fill's (the broker's time), else the close's receipt
+    day = max(fill_days) if fill_days else (ny_day(o.last_at) or ny_day(approved_at))
     rps = f["risk_per_share"]
     planned = rps * o.filled_qty if rps is not None else None
     if rps is None:
         notes.append("no positive risk per share (entry - stop): R not computed")
     pnl = o.realized_pnl
-    fee = _fees(o, close.get("exits"), fees, day, notes) if day is not None else None
+    fee = _fees(o, fills, fees, day, notes) if day is not None else None
     net = pnl - fee if pnl is not None and fee is not None else None
     slip = (o.avg_price - f["plan_entry"]
             if o.avg_price is not None and f["plan_entry"] is not None else None)
-    stop_exits = [(dec(x.get("qty")), dec(x.get("avg"))) for x in close.get("exits") or []
-                  if isinstance(x, Mapping) and x.get("by") == "stop"]
+    stop_exits = [(q, a) for q, a, _, by in fills or [] if by == "stop"]
     stop_slip = None
-    if stop_exits and all(q and a for q, a in stop_exits) and f["stop"] is not None:
+    if o.closed_by == "stop" and fills is None:
+        notes.append("stop slippage unknown (an exit fill is malformed)")
+    if stop_exits and f["stop"] is not None:
         shares = sum((q for q, _ in stop_exits), Decimal(0))
         stop_avg = sum((q * a for q, a in stop_exits), Decimal(0)) / shares
         stop_slip = (f["stop"] - stop_avg).quantize(RATIO, rounding=ROUND_HALF_EVEN)
+    max_loss, qty = f["max_loss"], f["qty"]
+    partial = isinstance(qty, int) and not isinstance(qty, bool) and 0 < o.filled_qty < qty
+    if partial:
+        notes.append(f"partial fill: {o.filled_qty} of {qty} shares; max_loss is the whole "
+                     "order's, max_loss_filled the filled shares' share of it")
     row = {
         "day": day, "symbol": o.symbol, "run_id": o.run_id, "plan_id": o.plan_id,
         "client_order_id": o.client_order_id, "approved_at": approved_at,
@@ -209,8 +254,11 @@ def closed_row(o: OrderState, approved: Mapping[str, Any], events: list[dict],
         "r_gross": ratio(pnl, planned) if pnl is not None else None,
         "r_net": ratio(net, planned) if net is not None else None,
         "net_vs_max_loss": ratio(net, f["max_loss"]) if net is not None else None,
-        "beyond_max_loss": (net < -f["max_loss"]
-                            if net is not None and f["max_loss"] is not None else None),
+        "max_loss_filled": ((max_loss * o.filled_qty / qty).quantize(Decimal("0.01"))
+                            if partial and max_loss is not None else max_loss),
+        # #334: the realized loss (before fees, which max_loss does not cover) vs max_loss
+        "beyond_max_loss": (pnl < -max_loss
+                            if pnl is not None and max_loss is not None else None),
         "entry_slippage": slip,
         "entry_slippage_vs_allowance": (ratio(slip, f["allowance"])
                                         if slip is not None else None),
@@ -230,7 +278,8 @@ def closed_row(o: OrderState, approved: Mapping[str, Any], events: list[dict],
 def not_taken_rows(entries: list[dict], records: Mapping[str, dict]) -> list[dict[str, Any]]:
     """Tickets asked and not approved: declined by a human, timed out (declined, with a
     run_day_approval_timeout for the same run), or refused by auto_paper's re-read."""
-    timed_out = {e.get("run_id") for e in entries if e.get("status") == TIMEOUT}
+    timed_out = {e.get("run_id") for e in entries if e.get("status") == TIMEOUT
+                 and isinstance(e.get("run_id"), str) and e.get("run_id")}
     out = []
     for e in entries:
         if e.get("status") != DECLINED or not isinstance(e.get("order"), Mapping):
@@ -267,6 +316,9 @@ def build(source: Source, fees: FeeSchedule) -> Ledger:
         elif isinstance(e.get("client_order_id"), str):
             events.setdefault(e["client_order_id"], []).append(e)
     ledger = Ledger(notes=list(source.notes))
+    times = [t for e in source.entries
+             if (t := aware(e.get("at") or e.get("checked_at") or e.get("approved_at")))]
+    copy_time = max(times) if times else None  # the copy's last entry: "now" for it
     for cid, o in orders.items():
         a = approved.get(cid, {})
         record = source.records.get(o.run_id)
@@ -275,10 +327,11 @@ def build(source: Source, fees: FeeSchedule) -> Ledger:
                 "filled_qty": o.filled_qty, "qty": o.qty}
         if o.status == CLOSED:
             ledger.closed.append(closed_row(o, a, events.get(cid, []), record, fees))
-        elif o.released or (o.status == APPROVED and not o.sent):
-            ledger.unfilled.append(base)
+        elif o.released or (o.status == APPROVED and copy_time is not None
+                            and o.unsent_expiry() <= copy_time):
+            ledger.unfilled.append(base)  # a zero fill, or an approval whose plan expired
         else:
-            ledger.open.append(base)
+            ledger.open.append(base)  # still may fill (or, unsent, be sent) as of the copy
     ledger.closed.sort(key=lambda r: (r["closed_at"], r["client_order_id"]))
     ledger.not_taken = not_taken_rows(source.entries, source.records)
     return ledger
@@ -336,8 +389,10 @@ def render(ledger: Ledger) -> str:
     lines.append("")
     for who in ("all", *APPROVERS):
         p = c[who]
-        lines.append(f"{who}: {p['closed']} closed, {p['wins']} won, net P&L "
-                     f"{_cell(p['net_pnl'])}, {p['beyond_max_loss']} lost more than max_loss")
+        pnl = (p["net_pnl"] if p["net_pnl"] is not None
+               else "unknown (a trade's fees are unknown, see its notes)")
+        lines.append(f"{who}: {p['closed']} closed, {p['wins']} won, net P&L {pnl}, "
+                     f"{p['beyond_max_loss']} lost more than max_loss")
     lines.append(f"Still open {c['open']}; never filled {c['unfilled']}; tickets not taken "
                  f"{c['not_taken']} (" + ", ".join(
                      f"{r['symbol']} {r['day']} {r['kind']}" for r in ledger.not_taken) + ")"

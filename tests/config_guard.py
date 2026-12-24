@@ -1,7 +1,7 @@
 """No test may read (or write) this machine's config/limits.json, config/run_day.json or
 config/evals.json (#288; evals.json: #334).
 
-Both files are git-ignored and exist only on a developer's PC, so a test that reads them can
+These files are git-ignored and exist only on a developer's PC, so a test that reads them can
 pass there and fail in CI, or change its meaning with a local edit (approval_mode,
 trading_enabled). Two layers, imported by tests/conftest.py and ui/tests/conftest.py:
 
@@ -9,7 +9,7 @@ trading_enabled). Two layers, imported by tests/conftest.py and ui/tests/conftes
     example files, so load_limits() reads the example limits and load_run_day_config()
     finds no run_day.json, as in CI. A test that needs another config writes its own;
   - the emergency STOP file (config/STOP, #298 PR 2) is a fresh temporary path per test;
-  - tripwire: opening one of the two real files raises, and the test fails at teardown even
+  - tripwire: opening one of the real files raises, and the test fails at teardown even
     when the code under test swallowed the error. It covers opens through Python (not another
     process, and not a raw Win32 CreateFileW such as ui/api/readers/shared_open.py, whose
     paths the redirect covers). It compares absolute paths, not resolved ones, so a symlink or
@@ -49,6 +49,7 @@ _REDIRECTS = (
     ("pipeline.universe_check", "CONFIG_PATH", EXAMPLE_CONFIG_DIR / "run_day.json"),
     ("ui.api.paths", "CONFIG_DIR", EXAMPLE_CONFIG_DIR),
     ("evals.costs", "CONFIG_DIR", EXAMPLE_CONFIG_DIR),
+    ("evals.source", "CONFIG_DIR", EXAMPLE_CONFIG_DIR),  # its write guard
 )
 
 violations: list[str] = []

@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import json
 from datetime import datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -43,7 +44,7 @@ def trade(when: datetime, *, fill: str = "100.02", exits: list[tuple[str, str, s
     None leaves them out of the closed entry."""
     a = approved(when, **kw)
     cid, qty = a["client_order_id"], a["order"]["qty"]
-    limit = str(round(float(a["order"]["entry"]) + float(a["order"]["slippage"]), 2))
+    limit = str(Decimal(a["order"]["entry"]) + Decimal(a["order"]["slippage"]))
 
     def ev(status: str, seconds: int, **fields: object) -> dict:
         return {"status": status, "client_order_id": cid,
@@ -59,10 +60,17 @@ def trade(when: datetime, *, fill: str = "100.02", exits: list[tuple[str, str, s
 
 def record(rid: str, *, setup: str = "orb", multiple: str = "1.00",
            suggested: str = "1.5", extended: bool = False, provisional: bool = True,
-           usage: tuple[int, int, int, int] = (1000, 100, 50, 25)) -> dict:
-    i, o, cw, cr = usage
-    call = {"usage": {"input_tokens": i, "output_tokens": o,
-                      "cache_creation_input_tokens": cw, "cache_read_input_tokens": cr}}
+           usage: tuple[int, int, int, int] = (1000, 100, 50, 25),
+           iterations: list[tuple[int, int, int, int]] | None = None) -> dict:
+    """A decision record whose three runs (an analyst, a debate turn, the Trader) each made
+    one call with `usage`, and, when given, those `iterations` (response.usage.iterations,
+    as real calls record them)."""
+    def u(t: tuple[int, int, int, int]) -> dict:
+        return dict(zip(("input_tokens", "output_tokens", "cache_creation_input_tokens",
+                         "cache_read_input_tokens"), t, strict=True))
+    call: dict = {"usage": u(usage)}
+    if iterations is not None:
+        call["iterations"] = [{"type": "message", "usage": u(t)} for t in iterations]
     run = {"calls": [call], "retries": []}
     return {"schema": 1, "run_id": rid, "symbol": "NVDA",
             "exit_plans": [{"plan_id": "plan-1", "setup": setup, "reward_to_risk": multiple,

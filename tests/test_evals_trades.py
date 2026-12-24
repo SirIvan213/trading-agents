@@ -9,10 +9,11 @@ from decimal import Decimal
 import pytest
 
 import evals.costs as costs
+import evals.source as source
 import evals.trades as tr
 from evals.costs import FeeSchedule, SecRate, TafRate, load_fees, parse_fees
-from evals.source import LIVE_JOURNAL_DIR, EvalsError, load, read_entries
-from tests.evals_helpers import DAY, approved, record, trade, write_copy
+from evals.source import EvalsError, load, read_entries
+from tests.evals_helpers import DAY, approved, record, run_id, trade, write_copy
 
 EXAMPLE = costs.CONFIG_DIR / costs.EXAMPLE_NAME
 NO_FEES = FeeSchedule("test", (SecRate(date(2000, 1, 1), Decimal(0)),),
@@ -42,7 +43,7 @@ def test_a_target_trade_scores_r_slippage_and_fees(tmp_path):
     assert row["r_net"] == Decimal("0.9780")
     assert row["entry_slippage"] == Decimal("0.04")
     assert row["entry_slippage_vs_allowance"] == Decimal("0.4000")  # of the 0.10 allowance
-    assert row["limit_price"] == Decimal("100.1")
+    assert row["limit_price"] == Decimal("100.10")
     assert row["net_vs_max_loss"] == Decimal("0.9314") and row["beyond_max_loss"] is False
     assert row["stop_slippage"] is None and row["closed_by"] == "target"
     assert row["approved_by"] == "auto_paper" and row["day"] == date(2026, 12, 29)
@@ -170,13 +171,52 @@ def test_a_malformed_line_in_the_middle_is_an_error(tmp_path):
         read_entries(path)
 
 
-def test_the_live_journal_is_refused_and_nothing_is_written_under_it(tmp_path):
-    with pytest.raises(EvalsError, match="COPY"):
-        read_entries(LIVE_JOURNAL_DIR / "decisions.jsonl")
+@pytest.fixture
+def live(tmp_path, monkeypatch):
+    """A stand-in for the repo's journal/ and config/ (never the real ones)."""
+    j, c = tmp_path / "live" / "journal", tmp_path / "live" / "config"
+    j.mkdir(parents=True)
+    c.mkdir()
+    monkeypatch.setattr(source, "LIVE_JOURNAL_DIR", j)
+    monkeypatch.setattr(source, "CONFIG_DIR", c)
+    return j, c
+
+
+def test_the_live_journal_is_refused_and_nothing_is_written_under_it(tmp_path, live):
+    journal_dir, config_dir = live
+    write_copy(journal_dir, [])
+    with pytest.raises(EvalsError, match="live journal"):
+        read_entries(journal_dir / "decisions.jsonl")
+    path = write_copy(tmp_path / "copy", [])
+    with pytest.raises(EvalsError, match="live journal"):
+        load(path, journal_dir / "records")
+    for target in (journal_dir / "evals-out.json", config_dir / "evals-out.json"):
+        code = tr.main(["--journal", str(path), "--config", str(EXAMPLE),
+                        "--json", str(target)])
+        assert code == 2 and not target.exists()
+
+
+def test_a_journal_with_its_lock_file_beside_it_is_refused(tmp_path):
     path = write_copy(tmp_path, [])
-    code = tr.main(["--journal", str(path), "--config", str(EXAMPLE),
-                    "--json", str(LIVE_JOURNAL_DIR / "evals-out.json")])
-    assert code == 2 and not (LIVE_JOURNAL_DIR / "evals-out.json").exists()
+    (tmp_path / "decisions.jsonl.lock").write_text("", encoding="utf-8")
+    with pytest.raises(EvalsError, match="lock file"):
+        read_entries(path)
+
+
+def test_a_report_never_overwrites_its_input(tmp_path, capsys):
+    path = write_copy(tmp_path, [])
+    before = path.read_text(encoding="utf-8")
+    for target in (path, tmp_path / "records" / "x.csv"):
+        assert tr.main(["--journal", str(path), "--config", str(EXAMPLE),
+                        "--csv", str(target)]) == 2
+    assert path.read_text(encoding="utf-8") == before
+    assert "overwrite an input" in capsys.readouterr().err
+
+
+def test_a_missing_records_folder_is_a_note(tmp_path):
+    path = write_copy(tmp_path, trade(DAY, exits=[("10", "102", "target")], pnl="20.00"))
+    src = load(path)
+    assert src.records == {} and "no records folder" in src.notes[0]
 
 
 def test_an_unreadable_record_is_a_note_not_an_error(tmp_path):
@@ -271,3 +311,93 @@ def test_a_local_config_wins_over_the_example(tmp_path, monkeypatch):
     (tmp_path / costs.CONFIG_NAME).write_text(EXAMPLE.read_text(encoding="utf-8"),
                                               encoding="utf-8")
     assert load_fees()[1] is None
+
+
+# ---- the reviewer's cases -------------------------------------------------------------
+
+def test_tokens_count_each_call_once_by_the_cap_rule():
+    # iterations summing to the top-level usage: counted once, not twice
+    rec = record("r", usage=(1000, 100, 0, 0), iterations=[(600, 60, 0, 0), (400, 40, 0, 0)])
+    assert tr.record_tokens(rec) == 3 * 1100
+    # a declined fallback hop: the iterations carry more than the top-level usage
+    rec = record("r", usage=(1000, 100, 0, 0),
+                 iterations=[(900, 10, 0, 0), (1000, 100, 0, 0)])
+    assert tr.record_tokens(rec) == 3 * (1900 + 110)
+    # iterations under-reporting a kind: the top-level value wins for that kind
+    rec = record("r", usage=(1000, 100, 0, 0), iterations=[(500, 200, 0, 0)])
+    assert tr.record_tokens(rec) == 3 * (1000 + 200)
+    assert tr.record_tokens(None) is None
+
+
+def test_a_partial_fill_then_cancel_then_close(tmp_path):
+    a = approved(DAY, qty=10)
+    cid = a["client_order_id"]
+
+    def ev(status, seconds, **f):
+        return {"status": status, "client_order_id": cid,
+                "at": (DAY + timedelta(seconds=seconds)).isoformat(), **f}
+    entries = [a, ev("submitting", 1), ev("submitted", 2),
+               ev("partially_filled", 3, filled_qty=4, avg_price="100.00"),
+               ev("cancelled", 60, filled_qty=4),
+               ev("closed", 600, closed_by="stop", realized_pnl="-12.00",
+                  exits=[{"qty": "4", "avg": "97.00", "by": "stop",
+                          "at": "2026-12-29T15:10:00Z"}])]
+    (row,) = ledger_of(tmp_path, entries).closed
+    assert row["filled_qty"] == 4 and row["planned_risk"] == Decimal("8.00")
+    assert row["r_gross"] == Decimal("-1.5000")
+    assert row["max_loss"] == Decimal("21.00") and row["max_loss_filled"] == Decimal("8.40")
+    assert "partial fill: 4 of 10" in row["notes"]
+    assert row["beyond_max_loss"] is False  # 12.00 against the order's 21.00 budget
+
+
+def test_a_phase_4_entry_without_client_order_id_or_approved_by(tmp_path):
+    t = trade(DAY, exits=[("10", "102", "target")], pnl="20.00")
+    del t[0]["client_order_id"], t[0]["approved_by"]
+    (row,) = ledger_of(tmp_path, t).closed
+    assert row["approved_by"] == "ivan" and row["r_gross"] == Decimal("1.0000")
+
+
+def test_a_malformed_exit_falls_back_to_the_estimate_and_says_so(tmp_path):
+    t = trade(DAY, exits=[("10", "not a price", "stop")], pnl="-20.00", closed_by="stop")
+    (row,) = ledger_of(tmp_path, t).closed
+    assert "an exit fill is malformed" in row["notes"]
+    assert "stop slippage unknown" in row["notes"] and row["stop_slippage"] is None
+    assert row["fees"] is not None
+
+
+def test_each_sell_pays_the_rate_of_its_own_fill_day(tmp_path):
+    # the stop filled on 2026-04-03 (SEC rate 0.00), the close was recorded the next morning
+    when = DAY.replace(year=2026, month=4, day=3)
+    t = trade(when, exits=[("10", "102.00", "target")], pnl="20.00")
+    t[-1]["exits"][0]["at"] = "2026-04-03T19:59:00Z"
+    t[-1]["at"] = when.replace(day=6, hour=9).isoformat()
+    (row,) = ledger_of(tmp_path, t).closed
+    assert row["day"] == date(2026, 4, 3) and row["fees"] == Decimal("0.01")  # TAF only
+
+
+def test_a_timeout_without_a_run_id_marks_nothing(tmp_path):
+    said_no = approved(DAY, symbol="NO") | {"status": "declined", "reason": "not approved",
+                                            "run_id": None}
+    orphan = {"status": "run_day_approval_timeout", "run_id": None, "at": DAY.isoformat()}
+    led = ledger_of(tmp_path, [said_no, orphan])
+    assert [r["kind"] for r in led.not_taken] == ["declined"]
+
+
+def test_an_unsent_approval_is_open_until_its_plan_expires(tmp_path):
+    a = approved(DAY, symbol="WAIT")  # expires 5 minutes after DAY
+    later = {"status": "pass", "run_id": run_id(), "symbol": "X",
+             "checked_at": (DAY + timedelta(minutes=1)).isoformat()}
+    led = ledger_of(tmp_path / "a", [a, later])
+    assert [r["symbol"] for r in led.open] == ["WAIT"] and led.unfilled == []
+    later["checked_at"] = (DAY + timedelta(minutes=10)).isoformat()
+    led = ledger_of(tmp_path / "b", [a, later])
+    assert [r["symbol"] for r in led.unfilled] == ["WAIT"] and led.open == []
+
+
+def test_the_report_says_why_a_total_is_unknown(tmp_path, capsys):
+    t = trade(DAY, exits=None, pnl="20.00")
+    t[3]["avg_price"] = "100.00"
+    path = write_copy(tmp_path, t)
+    led = tr.build(load(path), fees())
+    led.closed[0]["net_pnl"] = None  # as when fees are unknown
+    assert "unknown (a trade's fees are unknown" in tr.render(led)

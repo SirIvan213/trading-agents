@@ -20,6 +20,9 @@ from typing import Any
 
 REPO = Path(__file__).resolve().parent.parent
 LIVE_JOURNAL_DIR = REPO / "journal"
+CONFIG_DIR = REPO / "config"
+LOCK_SUFFIX = ".lock"  # journal.log.Journal.lock_path: <journal file>.lock beside a live one
+_INPUTS: set[Path] = set()  # what load() read: a report never overwrites its own input
 
 
 class EvalsError(ValueError):
@@ -27,25 +30,34 @@ class EvalsError(ValueError):
 
 
 def _inside(path: Path, folder: Path) -> bool:
+    """`path` is `folder` or under it. Fails closed: a path that cannot be resolved counts
+    as inside, so it is refused."""
     try:
         return Path(path).resolve().is_relative_to(folder.resolve())
-    except OSError:
-        return False
+    except (OSError, RuntimeError, ValueError):
+        return True
 
 
 def check_copy(path: Path) -> Path:
-    """`path` unless it lies under this repo's journal/ (the live journal): pass a copy."""
-    if _inside(path, LIVE_JOURNAL_DIR):
-        raise EvalsError("refused: that is under the repo's journal/ folder. Pass a COPY of "
-                         "the journal (for example in C:\\Users\\<you>\\ta-data), never the "
-                         "live one")
-    return Path(path)
+    """`path` unless it is a live journal: under this repo's journal/, or a journal file
+    with its lock file beside it (journal/ of another checkout). Pass a copy."""
+    path = Path(path)
+    if _inside(path, LIVE_JOURNAL_DIR) or path.with_name(path.name + LOCK_SUFFIX).exists():
+        raise EvalsError("refused: that looks like a live journal (under the repo's journal/ "
+                         "folder, or with a journal lock file beside it). Pass a COPY of the "
+                         "journal (for example in C:\\Users\\<you>\\ta-data)")
+    return path
 
 
 def check_output(path: Path) -> Path:
-    """`path` unless it lies under this repo's journal/: evals never writes there."""
-    if _inside(path, LIVE_JOURNAL_DIR):
-        raise EvalsError("refused: evals never writes under the repo's journal/ folder")
+    """`path` unless it lies under this repo's journal/ or config/, or is (or is under) an
+    input this run read: evals never writes there."""
+    if _inside(path, LIVE_JOURNAL_DIR) or _inside(path, CONFIG_DIR):
+        raise EvalsError("refused: evals never writes under the repo's journal/ or config/ "
+                         "folders")
+    if any(_inside(path, read) for read in _INPUTS):
+        raise EvalsError("refused: that would overwrite an input of this run (the journal "
+                         "copy or its records)")
     return Path(path)
 
 
@@ -129,6 +141,7 @@ def load(journal: Path, records: Path | None = None) -> Source:
     entries, notes = read_entries(Path(journal))
     folder = Path(records) if records is not None else Path(journal).parent / "records"
     recs, more = read_records(folder)
+    _INPUTS.update({Path(journal), folder})
     return Source(entries, recs, notes + more)
 
 
