@@ -39,7 +39,7 @@ from evals.barcache import (
     previous_session,
     session,
 )
-from evals.baseline import MAX_DECISIONS, PER_CYCLE, picks
+from evals.baseline import MAX_DECISIONS, PER_CYCLE, agent_candidates, picks
 from evals.benchmarks import BENCHMARK, active_days
 from evals.costs import load_fees
 from evals.source import REPO, EvalsError, load
@@ -77,6 +77,12 @@ def baseline_needs(entries: list[dict], limits: Limits, *, per_cycle: int = PER_
     day. Decided from the journal alone, before any bar is read."""
     chosen = picks(entries, limits, per_cycle=per_cycle, max_decisions=max_decisions)
     return sorted({(MINUTE, check_symbol(s), d) for d, _at, s in chosen.evaluations},
+                  key=lambda n: (n[0], n[1], n[2]))
+
+
+def decision_needs(entries: list[dict]) -> list[Need]:
+    """The minute bars evals.passes needs: each decision the agents journaled, on its day."""
+    return sorted({(MINUTE, check_symbol(s), d) for d, s in agent_candidates(entries)},
                   key=lambda n: (n[0], n[1], n[2]))
 
 
@@ -174,6 +180,8 @@ def main(argv: list[str] | None = None, *, fetcher: Fetcher | None = None,
     p.add_argument("--feed", choices=("sip", "iex"), default="sip")
     p.add_argument("--baseline", action="store_true",
                    help="also the minute bars of the candidates B0 evaluates (evals.baseline)")
+    p.add_argument("--decisions", action="store_true",
+                   help="also every agent decision's day (evals.passes)")
     p.add_argument("--per-cycle", type=int, default=PER_CYCLE,
                    help="with --baseline: as evals.baseline --per-cycle")
     p.add_argument("--max-decisions", type=int, default=MAX_DECISIONS,
@@ -198,6 +206,9 @@ def main(argv: list[str] | None = None, *, fetcher: Fetcher | None = None,
             wanted = sorted(set(wanted) | set(baseline_needs(
                 source.entries, limits, per_cycle=args.per_cycle,
                 max_decisions=args.max_decisions)), key=lambda n: (n[0], n[1], n[2]))
+        if args.decisions:
+            wanted = sorted(set(wanted) | set(decision_needs(source.entries)),
+                            key=lambda n: (n[0], n[1], n[2]))
         missing = [n for n in wanted if not cache.has(*n)]
     except (EvalsError, OSError, ValueError) as exc:
         print(f"evals.bars: {exc}", file=sys.stderr)
