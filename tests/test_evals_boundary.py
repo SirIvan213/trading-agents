@@ -8,8 +8,10 @@ Two checks over every module in evals/:
   2. at run time, importing the module in a fresh interpreter loads none of the denied
      modules and no network client.
 The network: no evals module reaches a network client, directly or through another module.
-evals.bars (the Alpaca bars fetcher, #334 PR 3) is the one exception, listed in
-NETWORK_ALLOWED; a module that imports it is flagged.
+Two modules reach tools.bars, which holds the Alpaca bars client, and are listed in
+NETWORK_ALLOWED: evals.bars (the bars fetcher, #334 PR 3) and evals.baseline (B0, PR 4), which
+imports only tools.bars's pure Bar and summarize and never its fetch_bars (GATEWAY_NAMES,
+checked on the module's syntax tree). A module that imports either one is flagged.
 """
 from __future__ import annotations
 
@@ -37,11 +39,18 @@ DENY = (
 )
 NETWORK = ("urllib.request", "http.client", "socket", "ssl", "requests", "httpx", "urllib3",
            "aiohttp", "websockets", "tools.http")
-# module -> the ONE project module through which it may reach the network. evals.bars alone:
-# it fetches Alpaca's flat-fee bars (rule 6) through tools.bars.fetch_bars. A network client
-# reached any other way (tools.earnings, tools.news, pipeline.events: paid or capped sources)
-# is still flagged, and so is any module that imports evals.bars.
-NETWORK_ALLOWED: dict[str, tuple[str, ...]] = {"evals.bars": ("tools.bars",)}
+# module -> the ONE project module through which it may reach the network. evals.bars
+# fetches Alpaca's flat-fee bars (rule 6) through tools.bars.fetch_bars; evals.baseline needs
+# tools.bars's pure summarize (the Technical analyst's bar summary) and may import only the
+# names in GATEWAY_NAMES. A network client reached any other way (tools.earnings, tools.news,
+# pipeline.events: paid or capped sources) is still flagged, and so is any module that
+# imports evals.bars or evals.baseline.
+NETWORK_ALLOWED: dict[str, tuple[str, ...]] = {"evals.bars": ("tools.bars",),
+                                               "evals.baseline": ("tools.bars",)}
+# module -> {gateway: the only names it may import from it}; a module not listed here may
+# import any name from its gateway (evals.bars, the one fetcher)
+GATEWAY_NAMES: dict[str, dict[str, frozenset[str]]] = {
+    "evals.baseline": {"tools.bars": frozenset({"Bar", "summarize"})}}
 DYNAMIC = ("exec", "eval", "compile", "__import__", "import_module", "run_module",
            "run_path")
 # modules that launch processes or load code by name: refused in evals/ itself
@@ -236,9 +245,56 @@ def test_the_checker_follows_network_imports_and_dynamic_code_transitively(tmp_p
         "tools.y: __import__() (dynamic code)"]
 
 
-def test_only_evals_bars_reaches_the_network_and_only_through_tools_bars(tmp_path):
-    assert NETWORK_ALLOWED == {"evals.bars": ("tools.bars",)}
+def gateway_name_problems(source: str, gateway: str, allowed: frozenset[str]) -> list[str]:
+    """Why `source` uses `gateway` beyond the `allowed` names: a plain `import gateway`, a
+    star import, another imported name, or an attribute or name that is not allowed spelled
+    the way the gateway's own functions are (fetch_*, get_json)."""
+    bad = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            bad += [f"import {a.name}" for a in node.names if _matches(a.name, (gateway,))]
+        elif isinstance(node, ast.ImportFrom) and node.module == gateway:
+            bad += [f"from {gateway} import {a.name}" for a in node.names
+                    if a.name not in allowed]
+        elif isinstance(node, ast.ImportFrom) and node.module == gateway.rsplit(".", 1)[0]:
+            last = gateway.rsplit(".", 1)[1]
+            bad += [f"from {node.module} import {last}" for a in node.names if a.name == last]
+        elif isinstance(node, ast.Name | ast.Attribute):
+            name = node.id if isinstance(node, ast.Name) else node.attr
+            if name.startswith("fetch_") or name == "get_json":
+                bad.append(f"uses {name}")
+    return bad
+
+
+def test_a_gateway_module_imports_only_its_allowed_names():
+    for module, gateways in GATEWAY_NAMES.items():
+        path = REPO / Path(*module.split(".")).with_suffix(".py")
+        source = path.read_text(encoding="utf-8")
+        for gateway, allowed in gateways.items():
+            assert gateway in NETWORK_ALLOWED[module]
+            assert gateway_name_problems(source, gateway, allowed) == []
+        # nor reach the network through another gateway module (evals.bars's fetcher)
+        mods, _ = imports_of(source, "evals")
+        assert [m for m in mods if _matches(m, tuple(set(NETWORK_ALLOWED) - {module}))] == []
+
+
+def test_the_name_check_catches_every_form():
+    allowed = frozenset({"Bar", "summarize"})
+    ok = "from tools.bars import Bar as B\nfrom tools.bars import summarize\nsummarize([])\n"
+    assert gateway_name_problems(ok, "tools.bars", allowed) == []
+    for bad in ("import tools.bars", "import tools.bars as tb",
+                "from tools.bars import fetch_bars", "from tools.bars import *",
+                "from tools import bars", "x = fetch_bars", "m.fetch_bars(1)",
+                "from tools.bars import get_json"):
+        assert gateway_name_problems(bad, "tools.bars", allowed), bad
+
+
+def test_only_evals_bars_and_baseline_reach_the_network_and_only_through_tools_bars(
+        tmp_path):
+    assert NETWORK_ALLOWED == {"evals.bars": ("tools.bars",),
+                               "evals.baseline": ("tools.bars",)}
     assert violations("import evals.bars", "evals", "evals.benchmarks")
+    assert violations("import evals.baseline", "evals", "evals.weekly")
     for rel, text in {"evals/__init__.py": "", "tools/__init__.py": "",
                       "tools/bars.py": "import tools.http\n",
                       "tools/news.py": "import tools.http\n",

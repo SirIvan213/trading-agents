@@ -39,6 +39,7 @@ from evals.barcache import (
     previous_session,
     session,
 )
+from evals.baseline import MAX_DECISIONS, PER_CYCLE, picks
 from evals.benchmarks import BENCHMARK, active_days
 from evals.costs import load_fees
 from evals.source import REPO, EvalsError, load
@@ -68,6 +69,15 @@ def needs(entries: list[dict], rows: Iterable[dict], limits: Limits) -> list[Nee
         out |= {(MINUTE, BENCHMARK, d), (DAILY, BENCHMARK, d),
                 (DAILY, BENCHMARK, previous_session(d))}
     return sorted(out, key=lambda n: (n[0], n[1], n[2]))
+
+
+def baseline_needs(entries: list[dict], limits: Limits, *, per_cycle: int = PER_CYCLE,
+                   max_decisions: int = MAX_DECISIONS) -> list[Need]:
+    """The minute bars B0 needs (evals.baseline.picks): each candidate it evaluates, on its
+    day. Decided from the journal alone, before any bar is read."""
+    chosen = picks(entries, limits, per_cycle=per_cycle, max_decisions=max_decisions)
+    return sorted({(MINUTE, check_symbol(s), d) for d, _at, s in chosen.evaluations},
+                  key=lambda n: (n[0], n[1], n[2]))
 
 
 class Fetcher(Protocol):
@@ -162,12 +172,20 @@ def main(argv: list[str] | None = None, *, fetcher: Fetcher | None = None,
     p.add_argument("--cache", type=Path, default=DEFAULT_CACHE,
                    help="the bar cache folder (default: evals/cache, git-ignored)")
     p.add_argument("--feed", choices=("sip", "iex"), default="sip")
+    p.add_argument("--baseline", action="store_true",
+                   help="also the minute bars of the candidates B0 evaluates (evals.baseline)")
+    p.add_argument("--per-cycle", type=int, default=PER_CYCLE,
+                   help="with --baseline: as evals.baseline --per-cycle")
+    p.add_argument("--max-decisions", type=int, default=MAX_DECISIONS,
+                   help="with --baseline: as evals.baseline --max-decisions")
     p.add_argument("--fetch", action="store_true",
                    help="fetch what is missing from Alpaca (flat fee; only after Ivan's "
                         "rule 6 approval of this tool)")
     p.add_argument("--env-file", type=Path, default=None,
                    help="the .env with the Alpaca keys (default: .env at the repo root)")
     args = p.parse_args(argv)
+    if args.per_cycle < 1 or args.max_decisions < 1:
+        p.error("--per-cycle and --max-decisions must be at least 1")
     try:
         limits = load_limits()
         fees, _ = load_fees(args.config)
@@ -176,6 +194,10 @@ def main(argv: list[str] | None = None, *, fetcher: Fetcher | None = None,
         cache = BarCache(args.cache, args.feed)
         wanted = needs(source.entries, ledger.closed + ledger.open + ledger.not_taken,
                        limits)
+        if args.baseline:
+            wanted = sorted(set(wanted) | set(baseline_needs(
+                source.entries, limits, per_cycle=args.per_cycle,
+                max_decisions=args.max_decisions)), key=lambda n: (n[0], n[1], n[2]))
         missing = [n for n in wanted if not cache.has(*n)]
     except (EvalsError, OSError, ValueError) as exc:
         print(f"evals.bars: {exc}", file=sys.stderr)
