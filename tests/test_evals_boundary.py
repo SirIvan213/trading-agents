@@ -117,8 +117,10 @@ def launchers(source: str) -> list[str]:
 def violations(source: str, package: str, module: str = "", root: Path = REPO) -> list[str]:
     """Why a module of `package` breaks the boundary: a chain like "evals.x -> pipeline.y ->
     tools.broker", a network import, or dynamic code. A module is visited once per kind of
-    path: through `module`'s network gateway (NETWORK_ALLOWED), or not; a network client is
-    allowed only on a path through the gateway."""
+    path: through `module`'s network gateway (NETWORK_ALLOWED), or not. A network client is
+    allowed only as a DIRECT import of the gateway (or of a network client so reached); every
+    other project module the gateway imports is checked as if reached any other way, so a
+    paid source behind the gateway (tools.news, tools.earnings) is still flagged."""
     mods, bad = imports_of(source, package, root)
     bad += launchers(source)
     gateways = NETWORK_ALLOWED.get(module, ())
@@ -129,7 +131,9 @@ def violations(source: str, package: str, module: str = "", root: Path = REPO) -
         mod, via = queue.pop(0)
         parts = mod.split(".")
         for m in (".".join(parts[:i]) for i in range(1, len(parts) + 1)):
-            gated = _matches(m, gateways) or (via is not None and via[1])
+            gated = _matches(m, gateways) or (
+                via is not None and via[1] and _matches(m, NETWORK)
+                and (_matches(via[0], gateways) or _matches(via[0], NETWORK)))
             key = (m, gated)
             if key in seen:
                 continue
@@ -245,3 +249,8 @@ def test_only_evals_bars_reaches_the_network_and_only_through_tools_bars(tmp_pat
     assert violations("import tools.bars\nimport tools.news\n", "evals", "evals.bars",
                       root=tmp_path) == ["tools.news -> tools.http (network)"]
     assert violations("import urllib.request\n", "evals", "evals.bars", root=tmp_path)
+    # a paid source reached THROUGH the gateway is still flagged
+    (tmp_path / "tools/bars.py").write_text("import tools.http\nimport tools.news\n",
+                                            encoding="utf-8")
+    assert violations("import tools.bars\n", "evals", "evals.bars", root=tmp_path) == [
+        "tools.bars -> tools.news -> tools.http (network)"]

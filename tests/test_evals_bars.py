@@ -414,6 +414,38 @@ def test_a_session_day_without_a_daily_bar_stays_missing(cache):
     assert not cache.has(DAILY, "SPY", date(2026, 12, 28))  # asked for again next time
 
 
+def test_an_empty_minute_reply_for_a_session_day_stays_missing(cache):
+    fake = FakeFetcher(lambda s, tf: [])
+    wanted = [(MINUTE, "OLD", TUE), (MINUTE, "OLD", date(2026, 12, 25))]  # 12-25: holiday
+    assert eb.fetch_missing(cache, wanted, fake, AFTER.date()) == 1
+    assert not cache.has(MINUTE, "OLD", TUE)  # renamed or delisted: reported, never cached
+    assert cache.has(MINUTE, "OLD", date(2026, 12, 25))  # no session: nothing to fetch
+    assert len(fake.calls) == 1
+
+
+def test_a_cache_write_failure_exits_1(tmp_path, cache, capsys, monkeypatch):
+    path = copy_with_trade(tmp_path)
+
+    def full(*a, **k):
+        raise OSError("disk full")
+    monkeypatch.setattr(BarCache, "save", full)
+    code = eb.main(args_for(path, cache, "--fetch"), fetcher=FakeFetcher(daily_and_minutes),
+                   now=AFTER)
+    assert code == 1 and "disk full" in capsys.readouterr().err
+
+
+def test_a_trade_held_overnight_needs_both_days_and_gets_no_h2(tmp_path, cache):
+    fees = load_fees(EXAMPLE)[0]
+    row = {**h2_row(TUE, ny(date(2026, 12, 28), "15:00")), "exited_at": ny(TUE, "10:00"),
+           "risk_per_share": D("2")}
+    assert bm.overnight(row) and not bm.overnight(h2_row(TUE, ny(TUE, "10:00")))
+    assert eb.needs([], [row], limits()) == [(MINUTE, "NVDA", date(2026, 12, 28)),
+                                             (MINUTE, "NVDA", TUE)]
+    cache.save(MINUTE, "NVDA", TUE, minutes(TUE, "15:55", [flat(101)]))
+    assert bm.h2_same_symbol(row, cache, limits(), fees, bm.Missing()) is None
+    assert bm.trade_excursion(row, cache, bm.Missing()) is None
+
+
 def test_a_failed_fetch_exits_1(tmp_path, cache, capsys):
     path = copy_with_trade(tmp_path)
 
@@ -432,10 +464,16 @@ def test_the_alpaca_fetcher_paces_and_retries_once_after_429(monkeypatch):
             raise RuntimeError("HTTP 429 too many requests")
         return {"bars": [{"t": "x"}]}
     monkeypatch.setattr(eb, "fetch_bars", fake_fetch)
-    clock = iter([0.0, 0.0, 0.1, 0.1, 0.2]).__next__
-    f = eb.AlpacaFetcher("sip", sleep=sleeps.append, clock=clock, min_interval_s=0.35)
+    now = [0.0]
+
+    def sleep(s):  # a real sleep moves the clock on
+        sleeps.append(s)
+        now[0] += s
+    f = eb.AlpacaFetcher("sip", sleep=sleep, clock=lambda: now[0], min_interval_s=0.35)
     assert f.bars("SPY", DAY, DAY, MINUTE) == [{"t": "x"}]
     assert calls == [("SPY", MINUTE, "sip")] * 2 and f.requests == 2
+    assert sleeps == [eb.RETRY_WAIT_S]  # the retry wait already covers the pacing
+    f.bars("SPY", DAY, DAY, MINUTE)  # straight after: paced
     assert sleeps == [eb.RETRY_WAIT_S, 0.35]
 
 

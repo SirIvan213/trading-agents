@@ -23,8 +23,11 @@ benchmark too (#334 section 2). Agent trades on a day that does not count are re
   - MAE and MFE (evals.excursion) for each closed trade.
 The flat-by exit (barcache.flat_by_exit): the close of the bar starting at the day's flat-by
 (12:55 on an early close), else of the last bar before it. Capital and the entry window come
-from the limits (config/limits.json; --capital overrides the capital). Money in Decimal,
-P&L rounded to the cent.
+from the limits (config/limits.json; --capital overrides the capital): TODAY's limits, for
+every day in the copy, so if the entry window or the flat-by changed, earlier days are
+counted and exited by the current times. A trade held overnight (filled on one day, closed on
+a later one) gets no H2 and no MAE / MFE (counted in held_overnight). Money in Decimal, P&L
+rounded to the cent.
 """
 from __future__ import annotations
 
@@ -123,12 +126,19 @@ def h1_intraday(cache: BarCache, days: Sequence[date], capital: Decimal, limits:
     return out
 
 
+def overnight(row: Mapping[str, Any]) -> bool:
+    """Filled on one New York day and closed on a later one."""
+    filled, day = row.get("filled_at"), row.get("day")
+    return isinstance(filled, datetime) and isinstance(day, date) and \
+        filled.astimezone(NY).date() != day
+
+
 def h2_same_symbol(row: Mapping[str, Any], cache: BarCache, limits: Limits,
                    fees: FeeSchedule, missing: Missing) -> Decimal | None:
     """The trade's filled shares, bought at its fill, held to the flat-by exit, minus the
     sell fees there. None without the bars, or without an exit bar after the fill."""
     day, fill, qty = row.get("day"), row.get("fill_avg"), row.get("filled_qty")
-    if not isinstance(day, date) or fill is None or not qty:
+    if not isinstance(day, date) or fill is None or not qty or overnight(row):
         return None
     try:
         bars = cache.minute(row["symbol"], day)
@@ -145,7 +155,7 @@ def h2_same_symbol(row: Mapping[str, Any], cache: BarCache, limits: Limits,
 def trade_excursion(row: Mapping[str, Any], cache: BarCache,
                     missing: Missing) -> dict | None:
     start, end = row.get("filled_at"), row.get("exited_at")
-    if start is None or end is None or row.get("fill_avg") is None:
+    if start is None or end is None or row.get("fill_avg") is None or overnight(row):
         return None
     try:
         bars = cache.minute(row["symbol"], start.astimezone(NY).date())
@@ -197,6 +207,7 @@ def report(source_entries: list[dict], closed: list[dict], cache: BarCache,
                         "intervals": [asdict(i) for i in diff.intervals]},
         "h2_total": sum((t["h2_pnl"] for t in trades if t["h2_pnl"] is not None),
                         Decimal("0.00")),
+        "held_overnight": sum(1 for r in closed if overnight(r)),
         "outside_days": {"trades": len(outside),
                          "net_pnl": sum((r["net_pnl"] for r in outside), Decimal("0.00"))},
         "missing": sorted(missing.items),
@@ -227,8 +238,10 @@ def render(rep: Mapping[str, Any]) -> str:
         + (f", {ci}" if ci else ""),
         f"  H1 intraday, entry-window start to the flat-by (diagnostic): "
         f"{rep['h1_intraday_total']}",
-        f"  H2 total over the closed trades: {rep['h2_total']}",
+        f"  H2 total over all closed trades (counted days or not): {rep['h2_total']}",
     ]
+    if rep["held_overnight"]:
+        lines.append(f"  {rep['held_overnight']} trades held overnight: no H2, no MAE / MFE")
     if rep["outside_days"]["trades"]:
         lines.append(f"  left out: {rep['outside_days']['trades']} agent trades (net "
                      f"{rep['outside_days']['net_pnl']}) on days that do not count")

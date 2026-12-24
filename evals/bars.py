@@ -53,13 +53,17 @@ Need = tuple[str, str, date]  # (timeframe, symbol, day)
 
 
 def needs(entries: list[dict], rows: Iterable[dict], limits: Limits) -> list[Need]:
-    """Every cache file the scoring needs: each row's (symbol, day) minute bars, and SPY's
+    """Every cache file the scoring needs: each row's minute bars on its day and on its fill's
+    day (they differ for a position held overnight), and SPY's
     minute bars and daily bars (each counted day, evals.benchmarks.active_days, and the
     session before it)."""
     out: set[Need] = set()
     for r in rows:
         if isinstance(r.get("symbol"), str) and isinstance(r.get("day"), date):
             out.add((MINUTE, check_symbol(r["symbol"]), r["day"]))
+            filled = r.get("filled_at")
+            if isinstance(filled, datetime):
+                out.add((MINUTE, check_symbol(r["symbol"]), filled.astimezone(NY).date()))
     for d in active_days(entries, limits):
         out |= {(MINUTE, BENCHMARK, d), (DAILY, BENCHMARK, d),
                 (DAILY, BENCHMARK, previous_session(d))}
@@ -110,9 +114,11 @@ def fetch_missing(cache: BarCache, wanted: list[Need], fetcher: Fetcher,
                   today: date) -> int:
     """Fetch what the cache lacks, for days BEFORE `today` (New York) only: a day still in
     progress, or whose daily bar may not be final, is never fetched, so the cache never
-    keeps a partial day. Minute bars: one request per (symbol, day). Daily bars: one request
-    per symbol over its days, one file per day that has a bar (a day without one stays
-    missing and is asked for again next time). Returns the number of files written."""
+    keeps a partial day. Minute bars: one request per (symbol, day); an empty reply for a
+    session day (a renamed or delisted symbol, a thin one on iex) is not cached, so the file
+    stays missing and the reports say so. A day with no session is cached empty. Daily bars:
+    one request per symbol over its days, one file per day that has a bar (a day without one
+    stays missing and is asked for again next time). Returns the number of files written."""
     wanted = [n for n in wanted if n[2] < today]
     written = 0
     for tf, symbol, day in wanted:
@@ -120,6 +126,8 @@ def fetch_missing(cache: BarCache, wanted: list[Need], fetcher: Fetcher,
             continue
         hours = session(day)
         raw = [] if hours is None else fetcher.bars(symbol, hours[0], hours[1], MINUTE)
+        if hours is not None and not raw:
+            continue
         cache.save(MINUTE, symbol, day, raw)
         written += 1
     daily: dict[str, list[date]] = {}
@@ -174,11 +182,11 @@ def main(argv: list[str] | None = None, *, fetcher: Fetcher | None = None,
         return 2
     today = ny_today(now)
     later = [n for n in missing if n[2] >= today]
+    print(f"{len(wanted)} bar files needed, {len(missing)} missing from the cache "
+          f"({args.feed}).")
     if later:
         print(f"{len(later)} of them are for today or later: never fetched before the day "
               "is over.")
-    print(f"{len(wanted)} bar files needed, {len(missing)} missing from the cache "
-          f"({args.feed}).")
     for tf, symbol, day in missing[:50]:
         print(f"  missing: {tf} {symbol} {day.isoformat()}")
     if len(missing) > 50:
@@ -197,7 +205,7 @@ def main(argv: list[str] | None = None, *, fetcher: Fetcher | None = None,
         fetcher = AlpacaFetcher(args.feed)
     try:
         written = fetch_missing(cache, missing, fetcher, today)
-    except (RuntimeError, ValueError, EvalsError) as exc:
+    except (RuntimeError, ValueError, EvalsError, OSError) as exc:
         print(f"evals.bars: a fetch failed ({type(exc).__name__}: {str(exc)[:200]})",
               file=sys.stderr)
         return 1
@@ -205,7 +213,8 @@ def main(argv: list[str] | None = None, *, fetcher: Fetcher | None = None,
     print(f"Fetched: {written} cache files written, {requests} requests.")
     still = [n for n in wanted if not cache.has(*n)]
     if still:
-        print(f"Still missing: {len(still)} (today or later, or no bar in the reply).")
+        print(f"Still missing: {len(still)} (today or later, or no bar in the reply: a "
+              "renamed or delisted symbol, or a thin one on iex).")
         return 3
     return 0
 
