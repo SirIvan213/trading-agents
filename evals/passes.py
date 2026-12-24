@@ -11,9 +11,9 @@ evals.bars --journal <copy> --decisions --baseline fetches, after #362). Pre-reg
     BUY or PASS is the Trader's action in the record (the journal's status without one).
     A PASS is "fatal Bear" when the Trader's forced_pass code is fatal_bear, "forced
     (other)" for any other code (analyst_failed, no_plans, ...), else a chosen PASS. A BUY's
-    fate: sent; refused at the re-check; changed after approval; approved, not sent; timed
-    out (a run_day_approval_timeout entry for the run); declined; no order (by stage, "price
-    moved" apart);
+    fate: sent; refused at the re-check ("price moved" apart); changed after approval;
+    approved, not sent; timed out (a run_day_approval_timeout entry for the run); declined;
+    no order (by stage, "price moved" apart);
   - the plan replayed: for a BUY, the plan the Trader chose (its plan_id in the record's plan
     ledger, exactly as the tools built it: the Trader picks no multiple). For a PASS, the
     plan B0's rule picks from that decision's ledger (evals.baseline.choose: none when every
@@ -22,7 +22,9 @@ evals.bars --journal <copy> --decisions --baseline fetches, after #362). Pre-reg
     No model text is read for any of it;
   - sent at the decision's end: the record's checked_at plus its analyst, debate and Trader
     timings (not the approval's or the send's; never before the plan's as_of), so a PASS's
-    plan meets the price the agents' time left it, as a BUY's did;
+    plan meets the price the agents' time left it, as a BUY's did. A sent BUY is replayed
+    from there too, not from its recorded send (under manual approval that comes up to a
+    ticket's wait later), so every decision is timed alike;
   - fills: evals.baseline.simulate, B0's 1-minute rules: the entry at the limit (entry + the
     slippage allowance, tools.slippage.minimum_allowance) if the next bar, within 60 s,
     trades at or below it; the stop at the stop price or a gap's open; the target only when
@@ -35,9 +37,10 @@ evals.bars --journal <copy> --decisions --baseline fetches, after #362). Pre-reg
     per-candidate differences with its bootstrap intervals:
       as traded: each side under its own limits. B0 as evals.baseline runs it (its cycle
         time, its menu, risk_check on its own simulated day). The agents' BUY counts its
-        replay only when the order was sent or refused because the price moved (whether the
-        limit fills is the replay's to say); a BUY a limit, the gate, a human or a timeout
-        stopped is 0R, as a refused B0 candidate is;
+        replay only when the order was sent or refused because the price moved, at sizing or
+        at the re-check (whether the limit fills is the replay's to say); a BUY a limit, the
+        gate, a human, a timeout or an unsent approval (--send off, a send failure) stopped
+        is 0R, as a refused B0 candidate is;
       same ledger: the agents' own decisions, at their send time, no limits on either side;
         only the choice differs: the agents' (the BUY's plan, or none for a PASS) against
         B0's rule over the same ledger, on the decisions where either side picked a plan.
@@ -72,7 +75,7 @@ TIMINGS = ("analysts", "debate", "trader")
 GROUPS = ("BUY", "PASS", "PASS: fatal Bear", "PASS: forced (other)")
 SETUPS = ("orb", "level")
 FATAL = "fatal_bear"
-REPLAYED_AS_TRADED = ("sent", "no order: price moved")
+REPLAYED_AS_TRADED = ("sent", "no order: price moved", "refused at the re-check: price moved")
 
 
 def _plans(record: Mapping[str, Any] | None) -> list[dict]:
@@ -116,8 +119,11 @@ def fate(statuses: Sequence[Mapping[str, Any]], *, sent: bool, timed_out: bool) 
     by = {e.get("status"): e for e in statuses}
     if sent:
         return "sent"
-    for status, name in (("refused_after_approval", "refused at the re-check"),
-                         ("changed_after_approval", "changed after approval"),
+    if "refused_after_approval" in by:
+        why = str(by["refused_after_approval"].get("reason") or "")
+        return "refused at the re-check: price moved" if "price moved" in why \
+            else "refused at the re-check"
+    for status, name in (("changed_after_approval", "changed after approval"),
                          ("approved_not_sent", "approved, not sent")):
         if status in by:
             return name
@@ -189,7 +195,7 @@ def replay(plan: Mapping[str, Any] | None, why: str | None, sent_at: datetime | 
     if plan is None:
         return {"outcome": "no plan", "why": why}
     if sent_at is None:
-        return {"outcome": "no plan", "why": "no decision time"}
+        return {"outcome": "no plan", "why": NO_TIME}
     entry, stop, target = (Decimal(str(plan[k])) for k in ("entry", "stop", "target"))
     allowance = minimum_allowance(entry, limits)
     sized = size_position(Plan(symbol, entry, stop, target), limits, slippage=allowance)
@@ -230,12 +236,15 @@ def _group_stats(rows: Sequence[dict], **kw) -> dict:
 # value of one side for one candidate: an R (0 for no trade), or None when it is unknown
 Side = Decimal | None
 UNKNOWN = ("bars missing", "no flat-by exit")
+NO_TIME = "no decision time"
 
 
 def _r(rp: Mapping[str, Any]) -> Side:
     if rp.get("outcome") == "filled":
         return rp["r_net"]
-    return None if rp.get("outcome") in UNKNOWN else Decimal(0)
+    if rp.get("outcome") in UNKNOWN or rp.get("why") == NO_TIME:
+        return None
+    return Decimal(0)
 
 
 def _paired(pairs: Mapping[tuple[date, str], tuple[Decimal, Decimal]], **kw) -> dict:
@@ -279,11 +288,10 @@ def as_traded(rows: Sequence[dict], entries: list[dict], cache: BarCache, limits
 def same_ledger(rows: Sequence[dict], **kw) -> dict:
     """The agents' choice vs B0's rule over the same ledger at the same time, no limits."""
     pairs: dict[tuple[date, str], tuple[Decimal, Decimal]] = {}
-    unknown = 0
-    for r in rows:
-        key = (r["day"], r["symbol"])
-        if key in pairs or not r["has_record"] or (r["plan"] is None
-                                                   and r["rule_plan"] is None):
+    unknown = same = 0
+    for r in rows:  # per decision: a run_id is decided once
+        key = (r["day"], r["run_id"])
+        if not r["has_record"] or (r["plan"] is None and r["rule_plan"] is None):
             continue  # neither side picked a plan: 0R both ways, nothing to compare
         if r["action"] == "BUY" and r["plan"] is None:
             unknown += 1
@@ -294,9 +302,8 @@ def same_ledger(rows: Sequence[dict], **kw) -> dict:
             unknown += 1
             continue
         pairs[key] = (mine, rule)
-    same = sum(1 for r in rows if r["action"] == "BUY" and r["plan"] is not None
-               and r["rule_plan"] is not None
-               and r["plan"].get("plan_id") == r["rule_plan"].get("plan_id"))
+        same += r["action"] == "BUY" and r["rule_plan"] is not None \
+            and r["plan"].get("plan_id") == r["rule_plan"].get("plan_id")
     return {**_paired(pairs, **kw), "not_known": unknown, "buys_matching_rule": same}
 
 
@@ -381,11 +388,12 @@ def render(rep: Mapping[str, Any]) -> str:
               f"{_c(t['mean_difference'])} ({_ci(t['intervals'])}). B0 assumed the event gate "
               f"CLEAR {t['b0_assumed_gates']} times; {t['not_known']} candidates left out "
               "(the agents' side unknown).",
-              f"The agents' choice vs B0's rule over the same ledgers, same time, no limits, "
-              f"on the {s['candidates']} decisions where either picked a plan: agents {_c(s['agent_mean_r'])}, rule "
+              "The agents' choice vs B0's rule over the same ledgers, same time, no limits, "
+              f"on the {s['candidates']} decisions where either picked a plan: agents "
+              f"{_c(s['agent_mean_r'])}, rule "
               f"{_c(s['b0_mean_r'])}; difference {_c(s['mean_difference'])} "
-              f"({_ci(s['intervals'])}). {s['buys_matching_rule']} BUYs chose the rule's own "
-              f"plan; {s['not_known']} decisions left out (a side unknown).", "",
+              f"({_ci(s['intervals'])}). Of their BUYs, {s['buys_matching_rule']} chose the "
+              f"rule's own plan; {s['not_known']} decisions left out (a side unknown).", "",
               "Replayed plans (day, symbol, group, plan, outcome, R):"]
     for r in rep["rows"]:
         rp = r["replay"]

@@ -120,7 +120,8 @@ def test_groups_and_fates_from_the_real_entry_shapes():
                entry("declined", "late", reason="not approved"),
                {"status": "run_day_approval_timeout", "symbol": "AAA", "run_id": "late",
                 "at": ny("10:05").isoformat()},
-               entry("refused_after_approval", "refused", reason="price moved"),
+               entry("refused_after_approval", "refused",
+                     reason="re-check failed at risk: max_trades_per_day"),
                entry("changed_after_approval", "changed"),
                entry("approved_not_sent", "unsent", client_order_id="ta-3"),
                entry("pass", "fatal", forced_pass="fatal_bear"),
@@ -271,6 +272,32 @@ def test_a_sent_buy_counts_its_replay_as_traded(cache, fixed_plan):
     t = ps.report(entries, records, cache, limits(), fees(), resamples=50)["as_traded"]
     assert (t["candidates"], t["agent_trades"], t["b0_trades"]) == (1, 1, 1)
     assert t["mean_difference"] == D("0.0000")
+
+
+def test_a_price_moved_refusal_at_the_re_check_is_replayed_as_traded(cache, fixed_plan):
+    target_day(cache, "AAA")
+    target_day(cache, "BBB")
+    records = {"a": record("a", "BUY", plans=[plan()], pid="plan-1"),
+               "b": {**record("b", "BUY", plans=[plan()], pid="plan-1"), "symbol": "BBB"}}
+    entries = [scan(ny("10:00", 3), "AAA"), scan(ny("10:20", 3), "BBB"),
+               entry("refused_after_approval", "a",
+                     reason="re-check failed at size: price moved: ask 100.4 is above"),
+               entry("refused_after_approval", "b", "BBB",
+                     reason="re-check failed at risk: daily loss")]
+    rep = ps.report(entries, records, cache, limits(), fees(), resamples=50)
+    rows = {r["run_id"]: r for r in rep["rows"]}
+    assert rows["a"]["kind"] == "refused at the re-check: price moved"
+    assert rows["b"]["kind"] == "refused at the re-check"
+    t = rep["as_traded"]
+    assert t["agent_trades"] == 1  # AAA's replay counts; BBB, refused by a limit, is 0R
+    assert t["candidates"] == 2
+
+
+def test_an_unknown_send_time_is_unknown_not_0r():
+    assert ps._r({"outcome": "no plan", "why": ps.NO_TIME}) is None
+    assert ps._r({"outcome": "no plan", "why": "no valid plan"}) == D(0)
+    assert ps._r({"outcome": "bars missing"}) is None
+    assert ps._r({"outcome": "no fill"}) == D(0)
 
 
 def test_a_pass_on_b0_s_trade_counts_against_the_agents(cache, fixed_plan):
