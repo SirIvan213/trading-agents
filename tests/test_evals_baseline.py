@@ -367,6 +367,12 @@ def test_a_stop_inside_the_flat_by_bar_is_never_reached():
     assert sim(rows)[1] == b0.Exit(ny(TUE, "15:55"), D("99"), "flatten")
 
 
+def test_no_cycle_scan_means_no_cycle(cache):
+    assert b0.cycle_scans([], limits()) == []
+    assert b0.cycle_scans([scan(ny(TUE, "09:40"), "PRE")], limits()) == []
+    assert b0.run([], cache, limits(), fees()).trades == []
+
+
 def test_a_restart_s_pre_scan_inside_the_window_is_not_a_cycle():
     entries = [scan(ny(TUE, "10:12", 5), "PRE1", "PRE2"),  # run_day started at 10:12
                scan(ny(TUE, "10:12", 40), "A", "B"), scan(ny(TUE, "10:17", 40), "C")]

@@ -250,8 +250,8 @@ def cycle_scans(entries: Iterable[dict], limits: Limits) -> list[tuple[datetime,
         syms = [c.strip().upper() for c in cands if isinstance(c, str) and c.strip()]
         out.append((at, syms))
     out.sort(key=lambda c: c[0])
-    return [c for c, nxt in zip(out, out[1:] + [None], strict=True)
-            if nxt is None or nxt[0] - c[0] >= PRE_SCAN_GAP]
+    return [c for i, c in enumerate(out)
+            if i + 1 == len(out) or out[i + 1][0] - c[0] >= PRE_SCAN_GAP]
 
 
 @dataclass(frozen=True)
