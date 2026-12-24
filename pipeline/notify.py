@@ -56,7 +56,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from journal.log import JournalError, unresolved_blocks
-from journal.orders import CLOSED, OrderError, OrderState, replay
+from journal.orders import APPROVED, CLOSED, OrderError, OrderState, replay
 from pipeline.market import NY
 from tools.config import AUTO_PAPER_APPROVAL
 
@@ -637,7 +637,7 @@ def drawdown(entries: list[dict], orders: Mapping[str, OrderState]) -> Drawdown:
     CLOSED at or after the start, by either approver (the $500 is an account limit), in the
     order they closed. A trade closed before the start is not counted."""
     starts = [t for e in entries
-              if e.get("status") == "approved_not_sent"
+              if e.get("status") == APPROVED
               and e.get("approved_by") == AUTO_PAPER_APPROVAL
               and (t := _aware_time(e.get("approved_at"))) is not None]
     if not starts:
@@ -659,6 +659,11 @@ def drawdown(entries: list[dict], orders: Mapping[str, OrderState]) -> Drawdown:
                     amount=peak - cumulative)
 
 
+def _cents(value: Decimal) -> Decimal:
+    """A zero shows as 0.00, like the recorded amounts (a sum from the $0 start is 0)."""
+    return value if value != 0 else Decimal("0.00")
+
+
 def drawdown_line(d: Drawdown) -> str:
     """The summary's drawdown line: a fixed template over the recorded P&L."""
     if d.since is None:
@@ -667,9 +672,9 @@ def drawdown_line(d: Drawdown) -> str:
     if d.amount is None:
         return (f"Drawdown since auto_paper began ({start}): UNKNOWN, the realized P&L of "
                 f"{d.unknown} cannot be read. Not counted as 0.")
-    return (f"Drawdown since auto_paper began ({start}): {d.amount} of the {DRAWDOWN_LIMIT} "
-            f"limit (peak {_signed(d.peak)}, now {_signed(d.now)}, "  # type: ignore[arg-type]
-            f"{d.trades} closed trades).")
+    return (f"Drawdown since auto_paper began ({start}): {_cents(d.amount)} of the "
+            f"{DRAWDOWN_LIMIT} limit (peak {_signed(_cents(d.peak))}, "  # type: ignore[arg-type]
+            f"now {_signed(_cents(d.now))}, {d.trades} closed trades).")  # type: ignore[arg-type]
 
 
 def drawdown_alert(d: Drawdown, today: date) -> Message | None:
@@ -696,13 +701,14 @@ def _safe_drawdown(entries: list[dict], orders: Mapping[str, OrderState]) -> Dra
 
 
 def summary_message(entries: list[dict], orders: Mapping[str, OrderState], today: date,
-                    counts: Mapping[str, Any], reason: str) -> Message:
+                    counts: Mapping[str, Any], reason: str,
+                    dd: Drawdown | str | None = None) -> Message:
     """The day's summary: decisions and tokens (the budget's counts), BUY / PASS / skip
     counts (today's journal entries), the decisions that failed on the Claude API with their
     failure class (run_day_api_failure entries: not counted as PASSes), trades, realized P&L
     (each closed trade's as recorded, and their display-only total), open blocks and the
     account's drawdown since auto_paper began (#334: display only; unknown is high
-    priority)."""
+    priority). `dd` is the drawdown already computed (_safe_drawdown), or None to compute it."""
     def on_day(e: dict) -> bool:
         return _ny_date(e.get("checked_at")) == today
 
@@ -726,6 +732,9 @@ def summary_message(entries: list[dict], orders: Mapping[str, OrderState], today
         except (InvalidOperation, ValueError, TypeError):
             known = False
     blocks = unresolved_blocks(entries)
+    if dd is None:
+        dd = _safe_drawdown(entries, orders)
+    dd_unknown = isinstance(dd, str) or dd.unknown is not None
     lines = [
         f"Day {today.isoformat()} ended: {reason}.",
         f"Decisions {counts.get('decisions', 'n/a')}: BUY {len(buys)}, PASS {passes}, "
@@ -736,6 +745,9 @@ def summary_message(entries: list[dict], orders: Mapping[str, OrderState], today
         f"Trades sent {len(sent)}, closed today {len(closed)}, still open {len(open_)}.",
         ("Realized P&L " + (_signed(total) if known else "n/a") + " ("
          + "; ".join(pnl_parts) + ")") if closed else "Realized P&L: no trade closed today.",
+        # before the variable-length lines, so _fit's cut never takes it
+        (f"Drawdown since auto_paper began: {dd}." if isinstance(dd, str)
+         else drawdown_line(dd)),
         f"Tokens used {counts.get('tokens_used', 'n/a')}.",
         (f"Open blocks {len(blocks)}: " + "; ".join(
             f"{b.get('block_id')} {b.get('kind')} {b.get('symbol') or ''}".strip()
@@ -743,10 +755,6 @@ def summary_message(entries: list[dict], orders: Mapping[str, OrderState], today
     ]
     if "budget" in counts:
         lines.append(f"Budget: {counts['budget']}.")
-    dd = _safe_drawdown(entries, orders)
-    dd_unknown = isinstance(dd, str) or dd.unknown is not None
-    lines.append(f"Drawdown since auto_paper began: {dd}." if isinstance(dd, str)
-                 else drawdown_line(dd))
     priority = HIGH if blocks or open_ or failed or dd_unknown else DEFAULT
     return Message(f"run_day summary {today.isoformat()}", "\n".join(lines), priority,
                    ("bar_chart",))
@@ -767,8 +775,8 @@ def summary_job(journal: Any, today: date, counts: Mapping[str, Any],
                             f"be read for the summary ({exc}). Decisions "
                             f"{counts.get('decisions', 'n/a')}, tokens used "
                             f"{counts.get('tokens_used', 'n/a')}.", HIGH, ("bar_chart",))]
-        messages = [summary_message(entries, orders, today, counts, reason)]
         dd = _safe_drawdown(entries, orders)
+        messages = [summary_message(entries, orders, today, counts, reason, dd)]
         alert = drawdown_alert(dd, today) if isinstance(dd, Drawdown) else None
         return messages + ([alert] if alert is not None else [])
     return build

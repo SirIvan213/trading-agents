@@ -218,3 +218,32 @@ def test_the_alert_text_survives_scrubbing():
     assert nt.scrub(alert.body, {}) == alert.body and nt.scrub(alert.title, {}) == alert.title
     line = nt.drawdown_line(drawdown(entries, replay(entries)))
     assert nt.scrub(line, {}) == line
+
+
+def test_a_trade_approved_before_the_start_and_closed_after_it_counts():
+    early = trade(DAY - timedelta(hours=1), "-80.00", by="ivan", symbol="EARLY")
+    early[-1]["at"] = (DAY + timedelta(hours=2)).isoformat()  # closes after the start
+    entries = early + day_of("-20.00")
+    d = drawdown(entries, replay(entries))
+    assert d.trades == 2 and d.amount == Decimal("100.00")
+
+
+def test_a_trade_closed_exactly_at_the_start_counts():
+    early = trade(DAY - timedelta(minutes=10), "-45.00", by="ivan", symbol="EDGE")
+    early[-1]["at"] = DAY.isoformat()  # closed at the first auto_paper approval's time
+    entries = early + day_of("5.00")
+    d = drawdown(entries, replay(entries))
+    assert d.trades == 2 and (d.peak, d.now, d.amount) == (Decimal("0"), Decimal("-40.00"),
+                                                           Decimal("40.00"))
+
+
+def test_no_trade_closed_yet_shows_zeros_with_cents():
+    entries = [approved_entry(DAY, symbol="OPEN") | {"approved_by": "auto_paper"}]
+    assert dd_line(entries) == ("Drawdown since auto_paper began (2026-12-29): 0.00 of the "
+                                "500 limit (peak 0.00, now 0.00, 0 closed trades).")
+
+
+def test_the_line_comes_before_the_variable_length_lines():
+    lines = summary(day_of("-10.00")).body.splitlines()
+    at = next(n for n, x in enumerate(lines) if x.startswith("Drawdown"))
+    assert lines[at - 1].startswith("Realized P&L") and lines[at + 1].startswith("Tokens")
