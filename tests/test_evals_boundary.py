@@ -8,12 +8,12 @@ Two checks over every module in evals/:
   2. at run time, importing the module in a fresh interpreter loads none of the denied
      modules and no network client.
 The network: no evals module reaches a network client, directly or through another module.
-Three modules reach tools.bars, which holds the Alpaca bars client, each only along the
+Four modules reach tools.bars, which holds the Alpaca bars client, each only along the
 import edges listed in GATEWAY_EDGES: evals.bars (the bars fetcher, #334 PR 3); evals.baseline
 (B0, PR 4), which imports only tools.bars's pure Bar and summarize and never its fetch_bars;
-and evals.weekly (PR 5), which imports only B0's report, cycle_scans and its two counts from
-evals.baseline and nothing from tools.bars (GATEWAY_NAMES, checked on the module's syntax
-tree). Any other module that imports one of them is flagged.
+evals.weekly (PR 5) and evals.passes (PR 7), which import only the names GATEWAY_NAMES lists
+from evals.baseline and nothing from tools.bars (checked on the module's syntax tree). Any
+other module that imports one of them is flagged.
 """
 from __future__ import annotations
 
@@ -54,7 +54,8 @@ GATEWAY_EDGES: dict[str, frozenset[tuple[str, str]]] = {
     "evals.bars": frozenset({("evals.bars", "tools.bars"), ("evals.bars", "evals.baseline"),
                              _B0_EDGE}),
     "evals.baseline": frozenset({_B0_EDGE}),
-    "evals.weekly": frozenset({("evals.weekly", "evals.baseline"), _B0_EDGE})}
+    "evals.weekly": frozenset({("evals.weekly", "evals.baseline"), _B0_EDGE}),
+    "evals.passes": frozenset({("evals.passes", "evals.baseline"), _B0_EDGE})}
 # module -> its gateway modules
 NETWORK_ALLOWED: dict[str, tuple[str, ...]] = {
     m: tuple(sorted({g for _, g in edges})) for m, edges in GATEWAY_EDGES.items()}
@@ -64,6 +65,8 @@ GATEWAY_NAMES: dict[str, dict[str, frozenset[str]]] = {
     "evals.baseline": {"tools.bars": frozenset({"Bar", "summarize"})},
     "evals.weekly": {"evals.baseline": frozenset({"MAX_DECISIONS", "PER_CYCLE", "cycle_scans",
                                                  "report"}),
+                     "tools.bars": frozenset()},
+    "evals.passes": {"evals.baseline": frozenset({"choose", "money", "run", "simulate"}),
                      "tools.bars": frozenset()}}
 DYNAMIC = ("exec", "eval", "compile", "__import__", "import_module", "run_module",
            "run_path")
@@ -308,10 +311,11 @@ def test_the_name_check_catches_every_form():
         assert gateway_name_problems(bad, "tools.bars", allowed), bad
 
 
-def test_only_the_three_gateways_reach_the_network_and_only_through_tools_bars(tmp_path):
+def test_only_the_four_gateways_reach_the_network_and_only_through_tools_bars(tmp_path):
     assert NETWORK_ALLOWED == {"evals.bars": ("evals.baseline", "tools.bars"),
                                "evals.baseline": ("tools.bars",),
-                               "evals.weekly": ("evals.baseline", "tools.bars")}
+                               "evals.weekly": ("evals.baseline", "tools.bars"),
+                               "evals.passes": ("evals.baseline", "tools.bars")}
     assert violations("import evals.bars", "evals", "evals.benchmarks")
     assert violations("import evals.baseline", "evals", "evals.trades")
     assert violations("import evals.bars", "evals", "evals.weekly")  # never the fetcher

@@ -229,6 +229,16 @@ def simulate(bars: Sequence[CachedBar], sent_at: datetime, limit: Decimal, stop:
     return nxt, (Exit(last.ts, last.close, "flatten") if last is not None else None)
 
 
+def money(shares: int, entry: Decimal, stop: Decimal, fill: Decimal, exit_price: Decimal,
+          day: date, fees: FeeSchedule) -> tuple[Decimal, Decimal, Decimal]:
+    """(gross, net, R net) of a long trade: gross rounded down to the cent, as tools.realized
+    does; sell fees as in the ledger (evals.costs); R = net / (shares x (entry - stop))."""
+    qty = Decimal(shares)
+    gross = (qty * (exit_price - fill)).quantize(CENT, ROUND_FLOOR)
+    net = gross - fees.sell_fees(day, qty, exit_price)
+    return gross, net, (net / (qty * (entry - stop))).quantize(PLACES, ROUND_HALF_EVEN)
+
+
 # ---- the cycles ----------------------------------------------------------------------
 
 def cycle_scans(entries: Iterable[dict], limits: Limits) -> list[tuple[datetime, list[str]]]:
@@ -417,17 +427,13 @@ def _evaluate(symbol: str, day: date, at: datetime, cache: BarCache, limits: Lim
     slip = allowance if fill == ALLOWANCE or median_slippage is None \
         else min(max(median_slippage, Decimal(0)), allowance)
     price = entry + slip
-    qty = Decimal(shares)
-    gross = (qty * (out.price - price)).quantize(CENT, ROUND_FLOOR)  # as tools.realized
-    net = gross - fees.sell_fees(day, qty, out.price)
-    risk = qty * (entry - stop)
+    gross, net, r_net = money(shares, entry, stop, price, out.price, day, fees)
     return {"day": day, "cycle_at": at, "symbol": symbol, "setup": plan["setup"],
             "structure": plan["structure"], "multiple": Decimal(plan["reward_to_risk"]),
             "entry": entry, "stop": stop, "target": target, "shares": shares,
             "max_loss": Decimal(str(sized["max_loss"])), "fill": price,
             "filled_at": fill_bar.ts, "exit": out.price, "exit_reason": out.reason,
-            "exited_at": out.at, "gross_pnl": gross, "net_pnl": net,
-            "r_net": (net / risk).quantize(PLACES, ROUND_HALF_EVEN),
+            "exited_at": out.at, "gross_pnl": gross, "net_pnl": net, "r_net": r_net,
             "atr_5m_provisional": plan["labels"].get("atr_5m_provisional")}, "sent"
 
 
