@@ -111,11 +111,14 @@ checks it against hard risk limits, and gets approval before anything reaches a
    charge. Requests on that plan are approved without a daily cap: snapshots, bars,
    quotes and trades on the `sip` (or `iex`) feed. They are approved for
    `pipeline.run_day` and the decision path it runs, for the market-data tools Ivan runs
-   (`pipeline.check_sip`, `pipeline.scan_replay`, `pipeline.universe_check`), and for
-   the market-data requests of `pipeline.probe_broker`. The three tools only read,
-   except `universe_check --write`, which backs up `config/run_day.json` and then
-   replaces its `universe`. The probe's `--live` paper orders are not covered by this
-   approval and stay under the normal rules.
+   (`pipeline.check_sip`, `pipeline.scan_replay`, `pipeline.universe_check`,
+   `evals.bars`), and for the market-data requests of `pipeline.probe_broker`. The four
+   tools only read, except `universe_check --write`, which backs up
+   `config/run_day.json` and then replaces its `universe`, and `evals.bars --fetch`,
+   which writes only 1-minute and daily bars for days already over into its git-ignored
+   cache (`evals/cache/`). Every other evals tool reads that cache and makes no request.
+   The probe's `--live` paper orders are not covered by this approval and stay under the
+   normal rules.
    - This approval covers Alpaca market data only. It never covers another paid source
      and never raises a cap. It never lets a Claude Code session start `run_day` or make
      market-data requests that Ivan did not ask for in that session.
