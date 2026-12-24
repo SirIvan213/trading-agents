@@ -109,3 +109,46 @@ def test_the_command_prints_stats_by_approver(tmp_path, capsys):
 def test_the_command_refuses_too_few_resamples(tmp_path):
     with pytest.raises(SystemExit):
         st.main(["--journal", str(tmp_path / "x"), "--resamples", "10"])
+
+
+# ---- the reviewer's cases -------------------------------------------------------------
+
+GOLDEN = rs("1", "-1", "1.5", "-1", "0.5", "2", "-1", "1", "-0.5", "0.25")
+
+
+def test_the_interval_is_pinned_for_seed_334():
+    """A golden value: a change of platform, Python or code that moves it shows here."""
+    assert st.bootstrap(GOLDEN, resamples=1000) == [
+        st.Interval(D("0.90"), D("-0.2500"), D("0.8250")),
+        st.Interval(D("0.95"), D("-0.3250"), D("0.9250"))]
+    s = st.difference(GOLDEN, rs("0", "0.5", "-1", "0.25"), resamples=1000)
+    assert s.benchmark_n == 4 and s.intervals == [
+        st.Interval(D("0.90"), D("-0.3250"), D("1.0500")),
+        st.Interval(D("0.95"), D("-0.4500"), D("1.1750"))]
+
+
+def test_paired_daily_differences_through_the_bootstrap():
+    days = [date(2026, 12, 29) + timedelta(days=n) for n in range(4)]
+    agent = {days[0]: D("20"), days[1]: D("-10"), days[3]: D("15")}
+    spy = {d: D("5") for d in days}
+    s = st.summarize(st.daily_differences(agent, spy, days), resamples=500)
+    assert s.n == 4 and s.mean == D("1.2500")  # (15 - 15 - 5 + 10) / 4
+    (_, i95) = s.intervals
+    assert i95.low <= s.mean <= i95.high
+
+
+def test_resamples_below_one_are_refused():
+    with pytest.raises(ValueError):
+        st.bootstrap(GOLDEN, resamples=0)
+
+
+def test_a_trade_without_net_pnl_makes_pnl_and_drawdown_unknown():
+    rows = [{"symbol": "A", "day": date(2026, 12, 29), "r_net": D("1"), "net_pnl": D("20")},
+            {"symbol": "B", "day": date(2026, 12, 29), "r_net": None, "net_pnl": None},
+            {"symbol": "C", "day": date(2026, 12, 30), "r_net": D("-1"), "net_pnl": D("-20")}]
+    s = st.ledger_stats(rows, resamples=200)
+    assert s["n"] == 2 and s["unscored"] == 1 and s["trades"] == 3
+    assert s["net_pnl"] is None and s["max_drawdown"] is None and s["current_drawdown"] is None
+    assert s["unknown_pnl"] == ["B 2026-12-29"]
+    text = st.render({"all": s})
+    assert "UNKNOWN (no net P&L for B 2026-12-29)" in text and "max drawdown" not in text

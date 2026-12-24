@@ -20,7 +20,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import date
-from decimal import ROUND_HALF_EVEN, Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN, Decimal, localcontext
 from pathlib import Path
 
 from evals.costs import load_fees
@@ -66,8 +66,8 @@ def _percentiles(draws: list[Decimal], level: Decimal) -> tuple[Decimal, Decimal
     draws = sorted(draws)
     n = len(draws)
     tail = (1 - level) / 2
-    lo = int((n * tail).to_integral_value(rounding="ROUND_FLOOR"))
-    hi = int((n * (1 - tail)).to_integral_value(rounding="ROUND_CEILING")) - 1
+    lo = int((n * tail).to_integral_value(rounding=ROUND_FLOOR))
+    hi = int((n * (1 - tail)).to_integral_value(rounding=ROUND_CEILING)) - 1
     return draws[max(lo, 0)], draws[min(hi, n - 1)]
 
 
@@ -84,11 +84,15 @@ def bootstrap(values: Sequence[Decimal], *, other: Sequence[Decimal] | None = No
     """Seeded percentile bootstrap intervals for the mean of `values`, or, with `other`,
     for mean(values) - mean(other). Empty when a group has fewer than 2 values (no
     interval can be told from one value)."""
+    if resamples < 1:
+        raise ValueError("resamples must be at least 1")
     groups = [list(values)] + ([list(other)] if other is not None else [])
     if any(len(g) < 2 for g in groups):
         return []
-    draws = _bootstrap_means(groups, random.Random(seed), resamples)
-    return [Interval(lv, *(_q(x) for x in _percentiles(draws, lv))) for lv in levels]
+    with localcontext() as ctx:  # the same digits whatever context a caller set
+        ctx.prec = 28
+        draws = _bootstrap_means(groups, random.Random(seed), resamples)
+        return [Interval(lv, *(_q(x) for x in _percentiles(draws, lv))) for lv in levels]
 
 
 @dataclass(frozen=True)
@@ -97,6 +101,7 @@ class Summary:
     mean: Decimal | None
     win_rate: Decimal | None
     intervals: list[Interval]
+    benchmark_n: int | None = None  # difference(): the benchmark group's size
 
     def interval(self, level: Decimal) -> Interval | None:
         return next((i for i in self.intervals if i.level == level), None)
@@ -109,11 +114,14 @@ def summarize(values: Sequence[Decimal], **kw) -> Summary:
 
 
 def difference(agent: Sequence[Decimal], benchmark: Sequence[Decimal], **kw) -> Summary:
-    """mean(agent) - mean(benchmark), each group resampled on its own (#334 decision 4:
-    the agent's mean R against B0's on the same candidates). `n` is the agent's count."""
+    """mean(agent) - mean(benchmark), each group resampled on its own (the two trade sets
+    differ, so there is no pairing to keep). #334 decision 4 compares them "on the same
+    candidates": the CALLER restricts both groups to the same days and candidates before
+    calling. `n` is the agent's count, `benchmark_n` the benchmark's."""
     a, b = mean(agent), mean(benchmark)
     diff = _q(a - b) if a is not None and b is not None else None
-    return Summary(len(agent), diff, None, bootstrap(agent, other=benchmark, **kw))
+    return Summary(len(agent), diff, None, bootstrap(agent, other=benchmark, **kw),
+                   len(benchmark))
 
 
 def daily_differences(agent: Mapping[date, Decimal], benchmark: Mapping[date, Decimal],
@@ -145,17 +153,26 @@ def drawdown(pnls: Sequence[Decimal]) -> Drawdown:
 # ---- the command ---------------------------------------------------------------------
 
 def ledger_stats(rows: Sequence[Mapping], **kw) -> dict:
-    """Stats for closed-trade rows (evals.trades): R net and net P&L. Rows without an R net
-    (no positive risk per share, or unknown fees) are counted apart, never as 0."""
+    """Stats for closed-trade rows (evals.trades), in close order.
+
+    Mean R, its intervals and the win rate use the rows with an R net (`n`); rows without
+    one (no positive risk per share, or unknown fees) are counted in `unscored`, never as 0.
+    Net P&L and the drawdowns use EVERY row: when one has no net P&L they are None (unknown)
+    and `unknown_pnl` names those trades, so a partial sum is never shown as the total."""
     scored = [r for r in rows if r.get("r_net") is not None]
     rs = [r["r_net"] for r in scored]
-    pnls = [r["net_pnl"] for r in rows if r.get("net_pnl") is not None]
+    unknown = [f"{r.get('symbol')} {r.get('day')}" for r in rows if r.get("net_pnl") is None]
     s = summarize(rs, **kw)
-    dd = drawdown(pnls)
-    return {"n": s.n, "unscored": len(rows) - len(scored), "mean_r": s.mean,
-            "win_rate": s.win_rate, "intervals": [asdict(i) for i in s.intervals],
-            "net_pnl": sum(pnls, Decimal("0.00")), "max_drawdown": dd.max_drawdown,
-            "current_drawdown": dd.current}
+    out = {"n": s.n, "unscored": len(rows) - len(scored), "mean_r": s.mean,
+           "win_rate": s.win_rate, "intervals": [asdict(i) for i in s.intervals],
+           "trades": len(rows), "unknown_pnl": unknown,
+           "net_pnl": None, "max_drawdown": None, "current_drawdown": None}
+    if not unknown:
+        pnls = [r["net_pnl"] for r in rows]
+        dd = drawdown(pnls)
+        out.update(net_pnl=sum(pnls, Decimal("0.00")), max_drawdown=dd.max_drawdown,
+                   current_drawdown=dd.current)
+    return out
 
 
 def render(stats: Mapping[str, dict]) -> str:
@@ -167,8 +184,10 @@ def render(stats: Mapping[str, dict]) -> str:
                                              if s["unscored"] else "")
                      + f", mean R {s['mean_r'] if s['mean_r'] is not None else '-'}, {ci}, "
                      f"win rate {s['win_rate'] if s['win_rate'] is not None else '-'}, "
-                     f"net P&L {s['net_pnl']}, max drawdown {s['max_drawdown']}, "
-                     f"current drawdown {s['current_drawdown']}")
+                     + (f"net P&L {s['net_pnl']}, max drawdown {s['max_drawdown']}, "
+                        f"current drawdown {s['current_drawdown']}" if not s["unknown_pnl"]
+                        else "net P&L and drawdown UNKNOWN (no net P&L for "
+                        + ", ".join(s["unknown_pnl"]) + ")"))
     return "\n".join(lines) + "\n"
 
 
