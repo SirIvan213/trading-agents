@@ -130,9 +130,9 @@ def week_copy(tmp_path, *, trades=(), extra=()):
     old = DAY - timedelta(days=7)
     entries = [{"status": "run_day_start", "day": "2026-12-22", "at": old.isoformat()},
                {"status": "run_day_start", "day": "2026-12-29", "at": DAY.isoformat()},
-               {"status": "pass", "run_id": "p" * 16, "symbol": "AMD", "forced_pass": True,
+               {"status": "pass", "run_id": "p" * 16, "symbol": "AMD", "forced_pass": "fatal_bear",
                 "checked_at": (DAY - timedelta(minutes=5)).isoformat()},
-               {"status": "pass", "run_id": "o" * 16, "symbol": "OLD", "forced_pass": False,
+               {"status": "pass", "run_id": "o" * 16, "symbol": "OLD", "forced_pass": None,
                 "checked_at": old.isoformat()}, *t, *extra]
     buy = {**record(rid, multiple="2", provisional=False), "checked_at": DAY.isoformat()}
     passed = {**record("p" * 16, extended=True, usage=(500, 50, 0, 0)),

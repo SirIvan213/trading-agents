@@ -139,7 +139,8 @@ def decisions(entries: Iterable[dict], records: Mapping[str, dict]) -> list[dict
                                     "action": "BUY", "forced_pass": False})
         if e.get("status") == "pass":
             row["action"] = "PASS"
-            row["forced_pass"] = e.get("forced_pass") is True
+            # a reason code ("fatal_bear", "analyst_failed", ...), or null
+            row["forced_pass"] = e.get("forced_pass") not in (None, "", False)
     for rid, row in rows.items():
         rec = records.get(rid)
         row["tokens"] = record_tokens(rec)
