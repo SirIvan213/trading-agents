@@ -8,10 +8,12 @@ Two checks over every module in evals/:
   2. at run time, importing the module in a fresh interpreter loads none of the denied
      modules and no network client.
 The network: no evals module reaches a network client, directly or through another module.
-Two modules reach tools.bars, which holds the Alpaca bars client, and are listed in
-NETWORK_ALLOWED: evals.bars (the bars fetcher, #334 PR 3) and evals.baseline (B0, PR 4), which
-imports only tools.bars's pure Bar and summarize and never its fetch_bars (GATEWAY_NAMES,
-checked on the module's syntax tree). A module that imports either one is flagged.
+Three modules reach tools.bars, which holds the Alpaca bars client, each only along the
+import edges listed in GATEWAY_EDGES: evals.bars (the bars fetcher, #334 PR 3); evals.baseline
+(B0, PR 4), which imports only tools.bars's pure Bar and summarize and never its fetch_bars;
+and evals.weekly (PR 5), which imports only B0's report, cycle_scans and its two counts from
+evals.baseline and nothing from tools.bars (GATEWAY_NAMES, checked on the module's syntax
+tree). Any other module that imports one of them is flagged.
 """
 from __future__ import annotations
 
@@ -39,18 +41,30 @@ DENY = (
 )
 NETWORK = ("urllib.request", "http.client", "socket", "ssl", "requests", "httpx", "urllib3",
            "aiohttp", "websockets", "tools.http")
-# module -> the ONE project module through which it may reach the network. evals.bars
-# fetches Alpaca's flat-fee bars (rule 6) through tools.bars.fetch_bars; evals.baseline needs
-# tools.bars's pure summarize (the Technical analyst's bar summary) and may import only the
-# names in GATEWAY_NAMES. A network client reached any other way (tools.earnings, tools.news,
-# pipeline.events: paid or capped sources) is still flagged, and so is any module that
-# imports evals.bars or evals.baseline.
-NETWORK_ALLOWED: dict[str, tuple[str, ...]] = {"evals.bars": ("tools.bars",),
-                                               "evals.baseline": ("tools.bars",)}
+# module -> the (importer, gateway) edges along which it may reach tools.bars, and through
+# it the network. evals.bars fetches Alpaca's flat-fee bars (rule 6) through
+# tools.bars.fetch_bars, and imports evals.baseline for --baseline; evals.baseline needs
+# tools.bars's pure summarize (the Technical analyst's bar summary); evals.weekly runs B0
+# through evals.baseline. A gateway counts only along its edge: evals.weekly importing
+# tools.bars itself, or evals.baseline through another module, is flagged. A network client
+# reached any other way (tools.earnings, tools.news, pipeline.events: paid or capped
+# sources) is still flagged, and so is any other module that imports one of these.
+_B0_EDGE = ("evals.baseline", "tools.bars")
+GATEWAY_EDGES: dict[str, frozenset[tuple[str, str]]] = {
+    "evals.bars": frozenset({("evals.bars", "tools.bars"), ("evals.bars", "evals.baseline"),
+                             _B0_EDGE}),
+    "evals.baseline": frozenset({_B0_EDGE}),
+    "evals.weekly": frozenset({("evals.weekly", "evals.baseline"), _B0_EDGE})}
+# module -> its gateway modules
+NETWORK_ALLOWED: dict[str, tuple[str, ...]] = {
+    m: tuple(sorted({g for _, g in edges})) for m, edges in GATEWAY_EDGES.items()}
 # module -> {gateway: the only names it may import from it}; a module not listed here may
 # import any name from its gateway (evals.bars, the one fetcher)
 GATEWAY_NAMES: dict[str, dict[str, frozenset[str]]] = {
-    "evals.baseline": {"tools.bars": frozenset({"Bar", "summarize"})}}
+    "evals.baseline": {"tools.bars": frozenset({"Bar", "summarize"})},
+    "evals.weekly": {"evals.baseline": frozenset({"MAX_DECISIONS", "PER_CYCLE", "cycle_scans",
+                                                 "report"}),
+                     "tools.bars": frozenset()}}
 DYNAMIC = ("exec", "eval", "compile", "__import__", "import_module", "run_module",
            "run_path")
 # modules that launch processes or load code by name: refused in evals/ itself
@@ -126,13 +140,15 @@ def launchers(source: str) -> list[str]:
 def violations(source: str, package: str, module: str = "", root: Path = REPO) -> list[str]:
     """Why a module of `package` breaks the boundary: a chain like "evals.x -> pipeline.y ->
     tools.broker", a network import, or dynamic code. A module is visited once per kind of
-    path: through `module`'s network gateway (NETWORK_ALLOWED), or not. A network client is
+    path: through `module`'s network gateways (each only along its GATEWAY_EDGES edge: from
+    the module itself, or from a gateway so reached), or not. A network client is
     allowed only as a DIRECT import of the gateway (or of a network client so reached); every
     other project module the gateway imports is checked as if reached any other way, so a
     paid source behind the gateway (tools.news, tools.earnings) is still flagged."""
     mods, bad = imports_of(source, package, root)
     bad += launchers(source)
     gateways = NETWORK_ALLOWED.get(module, ())
+    edges = GATEWAY_EDGES.get(module, frozenset())
     Key = tuple[str, bool]  # (module, reached through the gateway)
     seen: dict[Key, Key | None] = {}
     queue: list[tuple[str, Key | None]] = [(m, None) for m in mods]
@@ -140,7 +156,9 @@ def violations(source: str, package: str, module: str = "", root: Path = REPO) -
         mod, via = queue.pop(0)
         parts = mod.split(".")
         for m in (".".join(parts[:i]) for i in range(1, len(parts) + 1)):
-            gated = _matches(m, gateways) or (
+            # a gateway counts only along its edge, from the module or a gated gateway
+            importer = module if via is None else via[0] if via[1] else None
+            gated = (importer, m) in edges or (
                 via is not None and via[1] and _matches(m, NETWORK)
                 and (_matches(via[0], gateways) or _matches(via[0], NETWORK)))
             key = (m, gated)
@@ -274,8 +292,9 @@ def test_a_gateway_module_imports_only_its_allowed_names():
             assert gateway in NETWORK_ALLOWED[module]
             assert gateway_name_problems(source, gateway, allowed) == []
         # nor reach the network through another gateway module (evals.bars's fetcher)
+        others = tuple(set(NETWORK_ALLOWED) - {module} - set(NETWORK_ALLOWED[module]))
         mods, _ = imports_of(source, "evals")
-        assert [m for m in mods if _matches(m, tuple(set(NETWORK_ALLOWED) - {module}))] == []
+        assert [m for m in mods if _matches(m, others)] == []
 
 
 def test_the_name_check_catches_every_form():
@@ -289,12 +308,19 @@ def test_the_name_check_catches_every_form():
         assert gateway_name_problems(bad, "tools.bars", allowed), bad
 
 
-def test_only_evals_bars_and_baseline_reach_the_network_and_only_through_tools_bars(
-        tmp_path):
-    assert NETWORK_ALLOWED == {"evals.bars": ("tools.bars",),
-                               "evals.baseline": ("tools.bars",)}
+def test_only_the_three_gateways_reach_the_network_and_only_through_tools_bars(tmp_path):
+    assert NETWORK_ALLOWED == {"evals.bars": ("evals.baseline", "tools.bars"),
+                               "evals.baseline": ("tools.bars",),
+                               "evals.weekly": ("evals.baseline", "tools.bars")}
     assert violations("import evals.bars", "evals", "evals.benchmarks")
-    assert violations("import evals.baseline", "evals", "evals.weekly")
+    assert violations("import evals.baseline", "evals", "evals.trades")
+    assert violations("import evals.bars", "evals", "evals.weekly")  # never the fetcher
+    weekly = GATEWAY_NAMES["evals.weekly"]
+    for bad in ("from evals import baseline", "import evals.baseline",
+                "from evals.baseline import menu", "from evals.baseline import *"):
+        assert gateway_name_problems(bad, "evals.baseline", weekly["evals.baseline"]), bad
+    for bad in ("import tools.bars", "from tools.bars import summarize"):
+        assert gateway_name_problems(bad, "tools.bars", weekly["tools.bars"]), bad
     for rel, text in {"evals/__init__.py": "", "tools/__init__.py": "",
                       "tools/bars.py": "import tools.http\n",
                       "tools/news.py": "import tools.http\n",
@@ -310,3 +336,30 @@ def test_only_evals_bars_and_baseline_reach_the_network_and_only_through_tools_b
                                             encoding="utf-8")
     assert violations("import tools.bars\n", "evals", "evals.bars", root=tmp_path) == [
         "tools.bars -> tools.news -> tools.http (network)"]
+
+
+def test_a_gateway_counts_only_along_its_edge(tmp_path):
+    for rel, text in {"evals/__init__.py": "", "tools/__init__.py": "",
+                      "evals/baseline.py": "import tools.bars\n",
+                      "evals/x.py": "import evals.baseline\n",
+                      "evals/bars.py": "import tools.bars\n",
+                      "tools/bars.py": "import tools.http\n",
+                      "tools/http.py": "import urllib.request\n"}.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text, encoding="utf-8")
+    net = "evals.baseline -> tools.bars -> tools.http (network)"
+    assert violations("import evals.baseline\n", "evals", "evals.weekly", root=tmp_path) == []
+    assert violations("from evals.baseline import report\n", "evals", "evals.weekly",
+                      root=tmp_path) == []
+    # B0 reached through another module, tools.bars imported directly, the fetcher
+    assert violations("import evals.x\n", "evals", "evals.weekly", root=tmp_path) == [
+        "evals.x -> " + net]
+    assert violations("import tools.bars\n", "evals", "evals.weekly", root=tmp_path) == [
+        "tools.bars -> tools.http (network)"]
+    assert violations("import evals.bars\n", "evals", "evals.weekly", root=tmp_path) == [
+        "evals.bars -> tools.bars -> tools.http (network)"]
+    # any other module importing B0 is flagged; evals.bars may, along its edge
+    assert violations("import evals.baseline\n", "evals", "evals.trades",
+                      root=tmp_path) == [net]
+    assert violations("import evals.baseline\nimport tools.bars\n", "evals", "evals.bars",
+                      root=tmp_path) == []

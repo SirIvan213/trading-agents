@@ -121,3 +121,57 @@ def load_fees(path: Path | None = None) -> tuple[FeeSchedule, str | None]:
     if note:
         note += f", fee rates as of {fees.as_of}"
     return fees, note
+
+
+# ---- Claude and data costs (#334 decision 4: cost coverage) ---------------------------
+
+PRICE_KINDS = {"input_tokens": "input", "output_tokens": "output",
+               "cache_creation_input_tokens": "cache_write",
+               "cache_read_input_tokens": "cache_read"}
+
+
+@dataclass(frozen=True)
+class Costs:
+    """The monthly data fee and the Claude price table (USD per million tokens by model
+    and kind), with its as-of date. Never hard-coded: config/evals.json or the example."""
+    data_per_month: Decimal
+    prices_as_of: str
+    prices: dict[str, dict[str, Decimal]]
+
+    def tokens_cost(self, by_model: dict[str, dict[str, int]]) -> tuple[Decimal, list[str]]:
+        """(the USD cost of `by_model` tokens, the models the table has no price for: their
+        tokens are left out, so the cost is then a lower bound)."""
+        total, unknown = Decimal(0), []
+        for model, kinds in by_model.items():
+            table = self.prices.get(model)
+            if table is None:
+                unknown.append(model)
+                continue
+            for kind, n in kinds.items():
+                total += Decimal(n) * table[PRICE_KINDS[kind]] / MILLION
+        return total, sorted(unknown)
+
+
+def parse_costs(config: dict) -> Costs:
+    data = config.get("data") if isinstance(config, dict) else None
+    prices = config.get("claude_prices") if isinstance(config, dict) else None
+    if not isinstance(data, dict) or not isinstance(prices, dict) \
+            or not isinstance(prices.get("usd_per_million"), dict) \
+            or not prices["usd_per_million"]:
+        raise EvalsError("the evals config needs 'data' and 'claude_prices'")
+    table: dict[str, dict[str, Decimal]] = {}
+    for model, row in prices["usd_per_million"].items():
+        if not isinstance(row, dict) or set(row) != set(PRICE_KINDS.values()):
+            raise EvalsError(f"the price of {str(model)[:40]} needs exactly "
+                             + ", ".join(PRICE_KINDS.values()))
+        table[str(model)] = {k: _rate(v, f"{model} {k}") for k, v in row.items()}
+    return Costs(_rate(data.get("usd_per_month"), "usd_per_month"),
+                 str(prices.get("as_of") or "unknown"), table)
+
+
+def load_costs(path: Path | None = None) -> tuple[Costs, str | None]:
+    config, note = read_config(path)
+    costs = parse_costs(config)
+    if note:
+        note += f", Claude prices as of {costs.prices_as_of}"
+    return costs, note
