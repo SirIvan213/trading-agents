@@ -509,8 +509,10 @@ def test_the_summary_counts_the_day(tmp_path):
     assert lines[1] == "Decisions 6: BUY 5, PASS 2, failed 0, skipped 1."
     assert lines[2] == "Trades sent 2, closed today 2, still open 0."
     assert lines[3] == "Realized P&L +8.60 (TSLA -3.80; NVDA 12.40)"
-    assert lines[4] == "Tokens used 123456."
-    assert lines[5].startswith("Open blocks 1: ") and "orphan XYZ" in lines[5]
+    assert lines[4] == ("Drawdown since auto_paper began: auto_paper has not approved an "
+                        "order yet.")  # #334, tests/test_notify_drawdown.py
+    assert lines[5] == "Tokens used 123456."
+    assert lines[6].startswith("Open blocks 1: ") and "orphan XYZ" in lines[6]
     assert m.priority == HIGH  # an open block
 
 
