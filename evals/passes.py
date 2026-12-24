@@ -29,7 +29,9 @@ evals.bars --journal <copy> --decisions --baseline fetches, after #362). Pre-reg
     slippage allowance, tools.slippage.minimum_allowance) if the next bar, within 60 s,
     trades at or below it; the stop at the stop price or a gap's open; the target only when
     traded through; stop before target in the same bar; else out at the flat-by bar's
-    close. Size from tools.size.size_position (for the fees); no risk_check or event gate:
+    close (kept as pre-registered, #363; the report adds every score with the flat-by exits
+    at the flat-by bar's open, a sensitivity line that no decision uses). Size from
+    tools.size.size_position (for the fees); no risk_check or event gate:
     this scores the plan, not the day it fell on. R is the ledger's (evals.baseline.money).
     A group's mean R is over its FILLED plans; a no-fill is counted apart, never as 0R;
   - the agents vs B0, two ways, on each (day, symbol) both decided and whose bars are cached,
@@ -57,7 +59,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from evals.barcache import DEFAULT_CACHE, NY, BarCache, MissingBars
+from evals.barcache import CLOSE, DEFAULT_CACHE, NY, OPEN, BarCache, MissingBars
 from evals.baseline import choose, money, simulate
 from evals.baseline import run as b0_run
 from evals.costs import FeeSchedule, load_fees
@@ -190,8 +192,8 @@ def decisions(entries: Iterable[dict], records: Mapping[str, dict]) -> list[dict
 
 def replay(plan: Mapping[str, Any] | None, why: str | None, sent_at: datetime | None,
            symbol: str, day: date, cache: BarCache, limits: Limits,
-           fees: FeeSchedule) -> dict:
-    """A plan on the 1-minute bars (module docstring)."""
+           fees: FeeSchedule, basis: str = CLOSE) -> dict:
+    """A plan on the 1-minute bars (module docstring); `basis` prices a flat-by exit."""
     if plan is None:
         return {"outcome": "no plan", "why": why}
     if sent_at is None:
@@ -205,7 +207,8 @@ def replay(plan: Mapping[str, Any] | None, why: str | None, sent_at: datetime | 
         bars = cache.minute(symbol, day)
     except MissingBars as exc:
         return {"outcome": "bars missing", "missing": (exc.timeframe, exc.symbol, exc.day)}
-    fill_bar, out = simulate(bars, sent_at, entry + allowance, stop, target, day, limits)
+    fill_bar, out = simulate(bars, sent_at, entry + allowance, stop, target, day, limits,
+                             basis)
     base = {"setup": plan.get("setup"), "plan_id": plan.get("plan_id"), "entry": entry,
             "stop": stop, "target": target, "shares": int(sized["shares"])}
     if fill_bar is None:
@@ -257,9 +260,10 @@ def _paired(pairs: Mapping[tuple[date, str], tuple[Decimal, Decimal]], **kw) -> 
 
 
 def as_traded(rows: Sequence[dict], entries: list[dict], cache: BarCache, limits: Limits,
-              fees: FeeSchedule, **kw) -> dict:
-    """The agents vs B0 as each side would have traded (module docstring)."""
-    b0 = b0_run(entries, cache, limits, fees)
+              fees: FeeSchedule, basis: str = CLOSE, **kw) -> dict:
+    """The agents vs B0 as each side would have traded (module docstring); `basis` prices
+    B0's flat-by exits, as the rows' replays were priced."""
+    b0 = b0_run(entries, cache, limits, fees, basis=basis)
     missing = {(d, s) for _tf, s, d in b0.missing}
     b0_r = {(t["day"], t["symbol"]): t["r_net"] for t in b0.trades}
     pairs: dict[tuple[date, str], tuple[Decimal, Decimal]] = {}
@@ -307,21 +311,50 @@ def same_ledger(rows: Sequence[dict], **kw) -> dict:
     return {**_paired(pairs, **kw), "not_known": unknown, "buys_matching_rule": same}
 
 
-def report(entries: list[dict], records: Mapping[str, dict], cache: BarCache,
-           limits: Limits, fees: FeeSchedule, **kw) -> dict:
-    rows = decisions(entries, records)
+def _replays(rows: Sequence[dict], cache: BarCache, limits: Limits, fees: FeeSchedule,
+             basis: str) -> list[dict]:
+    """The rows with their replay and their rule's replay, flat-by exits priced on `basis`."""
+    out = []
     for r in rows:
-        r["replay"] = replay(r["plan"], r["no_plan"], r["sent_at"], r["symbol"], r["day"],
-                             cache, limits, fees)
-        r["rule_replay"] = (r["replay"] if r["action"] == "PASS" else replay(
+        mine = replay(r["plan"], r["no_plan"], r["sent_at"], r["symbol"], r["day"], cache,
+                      limits, fees, basis)
+        rule = mine if r["action"] == "PASS" else replay(
             r["rule_plan"], r["rule_no_plan"], r["rule_sent_at"], r["symbol"], r["day"],
-            cache, limits, fees))
-    groups = {g: _group_stats([r for r in rows if r["group"] == g], **kw) for g in GROUPS}
+            cache, limits, fees, basis)
+        out.append({**r, "replay": mine, "rule_replay": rule})
+    return out
+
+
+def _buy_vs_pass(rows: Sequence[dict], **kw) -> dict:
     buy_r = [r["replay"]["r_net"] for r in rows
              if r["action"] == "BUY" and r["replay"].get("outcome") == "filled"]
     pass_r = [r["replay"]["r_net"] for r in rows
               if r["action"] == "PASS" and r["replay"].get("outcome") == "filled"]
     d = difference(buy_r, pass_r, **kw)
+    return {"buy_n": d.n, "pass_n": d.benchmark_n, "difference": d.mean,
+            "intervals": _intervals(d)}
+
+
+def sensitivity(rows: Sequence[dict], entries: list[dict], cache: BarCache, limits: Limits,
+                fees: FeeSchedule, **kw) -> dict:
+    """The sensitivity line (#363): the headline scores with every flat-by exit, the
+    decisions' and B0's, at the flat-by bar's open. No decision uses it."""
+    rows = _replays(rows, cache, limits, fees, OPEN)
+    groups = {g: _group_stats([r for r in rows if r["group"] == g], **kw) for g in GROUPS}
+    traded = as_traded(rows, entries, cache, limits, fees, basis=OPEN, **kw)
+    ledger = same_ledger(rows, **kw)
+    return {"groups": {g: {"filled": s["filled"], "mean_r": s["mean_r"]}
+                       for g, s in groups.items()},
+            "buy_vs_pass": _buy_vs_pass(rows, **kw)["difference"],
+            "as_traded": traded["mean_difference"], "same_ledger": ledger["mean_difference"],
+            "flatten_exits": sum(1 for r in rows
+                                 if r["replay"].get("exit_reason") == "flatten")}
+
+
+def report(entries: list[dict], records: Mapping[str, dict], cache: BarCache,
+           limits: Limits, fees: FeeSchedule, **kw) -> dict:
+    rows = _replays(decisions(entries, records), cache, limits, fees, CLOSE)
+    groups = {g: _group_stats([r for r in rows if r["group"] == g], **kw) for g in GROUPS}
     kinds = {k: _group_stats([r for r in rows if r["action"] == "BUY" and r["kind"] == k],
                              **kw)
              for k in sorted({r["kind"] for r in rows if r["action"] == "BUY"})}
@@ -332,9 +365,9 @@ def report(entries: list[dict], records: Mapping[str, dict], cache: BarCache,
             "without_record": sum(1 for r in rows if not r["has_record"]),
             "off_multiple": sum(1 for r in rows if r["off_multiple"]),
             "groups": groups, "buy_by_fate": kinds,
-            "buy_vs_pass": {"buy_n": d.n, "pass_n": d.benchmark_n, "difference": d.mean,
-                            "intervals": _intervals(d)},
+            "buy_vs_pass": _buy_vs_pass(rows, **kw),
             "as_traded": traded, "same_ledger": same_ledger(rows, **kw),
+            "flat_by_open": sensitivity(rows, entries, cache, limits, fees, **kw),
             "rows": [{k: v for k, v in r.items() if k not in ("plan", "rule_plan")}
                      for r in rows],
             "decisions_missing": own_missing, "b0_missing": traded["missing"],
@@ -393,7 +426,14 @@ def render(rep: Mapping[str, Any]) -> str:
               f"{_c(s['agent_mean_r'])}, rule "
               f"{_c(s['b0_mean_r'])}; difference {_c(s['mean_difference'])} "
               f"({_ci(s['intervals'])}). Of their BUYs, {s['buys_matching_rule']} chose the "
-              f"rule's own plan; {s['not_known']} decisions left out (a side unknown).", "",
+              f"rule's own plan; {s['not_known']} decisions left out (a side unknown).", ""]
+    fo = rep["flat_by_open"]
+    lines += ["Sensitivity (#363, not used by any decision): every flat-by exit (the "
+              f"decisions' replays had {fo['flatten_exits']}; B0's and the rule's too) at the "
+              "flat-by bar's open instead of its close: "
+              + ", ".join(f"{g} mean R {_c(s['mean_r'])}" for g, s in fo["groups"].items())
+              + f"; BUY - PASS {_c(fo['buy_vs_pass'])}; agents - B0 as traded "
+              f"{_c(fo['as_traded'])}, same ledger {_c(fo['same_ledger'])}.", "",
               "Replayed plans (day, symbol, group, plan, outcome, R):"]
     for r in rep["rows"]:
         rp = r["replay"]

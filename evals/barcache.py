@@ -34,6 +34,9 @@ SYMBOL = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
 RESERVED = frozenset({"CON", "PRN", "AUX", "NUL", *(f"COM{n}" for n in range(1, 10)),
                       *(f"LPT{n}" for n in range(1, 10))})
 ONE_MINUTE = timedelta(minutes=1)
+# the flat-by exit's price on its bar (#363): CLOSE counts; OPEN is a sensitivity line only
+CLOSE, OPEN = "close", "open"
+BASES = (CLOSE, OPEN)
 
 
 class MissingBars(EvalsError):
@@ -167,6 +170,11 @@ class BarCache:
             return []
         return [b for b in self._load(MINUTE, symbol, day) if hours[0] <= b.ts < hours[1]]
 
+    def minute_all(self, symbol: str, day: date) -> list[Bar]:
+        """Every cached 1-minute bar of the day, extended hours included (evals.exit_check's
+        daily-close check; scoring uses minute())."""
+        return self._load(MINUTE, symbol, day)
+
     def close(self, symbol: str, day: date) -> Decimal:
         """The day's daily close. MissingBars when the cache has no bar for it."""
         bars = self._load(DAILY, symbol, day)
@@ -210,3 +218,16 @@ def flat_by_exit(bars: list[Bar], day: date, limits: Limits,
     if bar is None or (after is not None and bar.ts + ONE_MINUTE <= after):
         return None
     return bar
+
+
+def flat_by_price(bar: Bar, day: date, limits: Limits, basis: str = CLOSE) -> Decimal:
+    """The exit price on `bar`, flat_by_exit's bar. CLOSE, the one every decision rule uses:
+    the bar's close (pre-registered in #334 section 2, kept by Ivan's decision on #363).
+    OPEN, a sensitivity line only: the flat-by bar's open, the price when the flatten job's
+    market sell is due. On the fallback bar (the last one ending before the flat-by) the
+    close already is the price at the flat-by, so both bases use it."""
+    if basis not in BASES:
+        raise ValueError(f"basis must be one of {', '.join(BASES)}")
+    if basis == OPEN and bar.ts == flat_by_time(day, limits):
+        return bar.open
+    return bar.close

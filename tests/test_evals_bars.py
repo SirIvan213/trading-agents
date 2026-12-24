@@ -483,3 +483,49 @@ def test_the_alpaca_fetcher_raises_other_errors(monkeypatch):
     monkeypatch.setattr(eb, "fetch_bars", fake_fetch)
     with pytest.raises(RuntimeError, match="403"):
         eb.AlpacaFetcher("sip", sleep=lambda s: None).bars("SPY", DAY, DAY, MINUTE)
+
+
+# ---- the flat-by exit at the bar's open: the sensitivity line (#363) -----------------
+
+def test_flat_by_price_uses_the_open_only_on_the_flat_by_bar():
+    before, at = parse(minutes(TUE, "15:54", [(99, 99.5, 98.5, 99.25),
+                                              (101, 102, 100, 101.5)]))
+    lim = limits()
+    assert barcache.flat_by_price(at, TUE, lim) == D("101.5")
+    assert barcache.flat_by_price(at, TUE, lim, barcache.OPEN) == D("101")
+    assert barcache.flat_by_price(before, TUE, lim, barcache.OPEN) == D("99.25")
+    with pytest.raises(ValueError):
+        barcache.flat_by_price(at, TUE, lim, "high")
+
+
+def test_h1_intraday_and_h2_at_the_flat_by_bar_s_open(cache):
+    cache.save(MINUTE, "SPY", TUE, minutes(TUE, "09:45", [flat(500)])
+               + minutes(TUE, "15:55", [(505, 511, 504, 510)]))
+    got = bm.h1_intraday(cache, [TUE], D("5000"), limits(), bm.Missing(), barcache.OPEN)
+    assert got == {TUE: D("50.00")}  # 500 to 505, the 15:55 bar's open
+    cache.save(MINUTE, "NVDA", TUE, minutes(TUE, "15:55", [(101, 101.6, 100.9, 101.5)]))
+    fees = load_fees(EXAMPLE)[0]
+    h2 = bm.h2_same_symbol(h2_row(TUE, ny(TUE, "10:00", 10)), cache, limits(), fees,
+                           bm.Missing(), barcache.OPEN)
+    assert h2 == D("9.80") - D("0.04")  # 10 x (101 - 100.02), minus the sell's fees
+
+
+def test_the_report_shows_the_open_as_a_sensitivity_line(tmp_path, cache, capsys):
+    full_cache(cache)
+    cache.save(MINUTE, "SPY", TUE, minutes(TUE, "09:45", [flat(500)])
+               + minutes(TUE, "15:55", [(502, 503, 497, 498)]))
+    cache.save(MINUTE, "NVDA", TUE, minutes(TUE, "10:00", [(100, 101, 99, 100.5),
+                                                          (100.5, 102.5, 100, 102)])
+               + minutes(TUE, "15:55", [(102, 102, 100.5, 101)]))
+    path = copy_with_trade(tmp_path)
+    out = tmp_path / "out" / "b.json"
+    assert bm.main(["--journal", str(path), "--config", str(EXAMPLE), "--cache",
+                    str(cache.root), "--json", str(out)]) == 0
+    text = capsys.readouterr().out
+    assert "H1 intraday, entry-window start to the flat-by (diagnostic): -20.00" in text
+    assert ("the flat-by exit at the flat-by bar's open: H1 intraday 20.00, H2 total 19.96"
+            in text)
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["flat_by_open"] == {"h1_intraday_total": "20.00", "h2_total": "19.96"}
+    assert data["trades"][0]["h2_pnl"] == "9.96" and data["trades"][0]["h2_pnl_at_open"] == \
+        "19.96"

@@ -25,7 +25,9 @@ The flat-by exit (barcache.flat_by_exit): the close of the bar starting at the d
 (12:55 on an early close), else of the last bar before it. Capital and the entry window come
 from the limits (config/limits.json; --capital overrides the capital): TODAY's limits, for
 every day in the copy, so if the entry window or the flat-by changed, earlier days are
-counted and exited by the current times. A trade held overnight (filled on one day, closed on
+counted and exited by the current times. The close is kept as pre-registered (#363); H1
+intraday and H2 are also shown with the flat-by exit at the flat-by bar's OPEN, a sensitivity
+line that no decision uses. A trade held overnight (filled on one day, closed on
 a later one) gets no H2 and no MAE / MFE (counted in held_overnight). Money in Decimal, P&L
 rounded to the cent.
 """
@@ -41,12 +43,15 @@ from pathlib import Path
 from typing import Any
 
 from evals.barcache import (
+    CLOSE,
     DEFAULT_CACHE,
     NY,
+    OPEN,
     BarCache,
     MissingBars,
     bar_at,
     flat_by_exit,
+    flat_by_price,
     previous_session,
     session,
 )
@@ -109,9 +114,10 @@ def h1_close_to_close(cache: BarCache, days: Sequence[date], capital: Decimal,
 
 
 def h1_intraday(cache: BarCache, days: Sequence[date], capital: Decimal, limits: Limits,
-                missing: Missing) -> dict[date, Decimal]:
+                missing: Missing, basis: str = CLOSE) -> dict[date, Decimal]:
     """SPY from the first price at the entry-window start to the flat-by exit, on
-    `capital`, by counted day (a diagnostic)."""
+    `capital`, by counted day (a diagnostic). `basis` prices the flat-by exit
+    (barcache.flat_by_price)."""
     out = {}
     for d in days:
         try:
@@ -122,7 +128,7 @@ def h1_intraday(cache: BarCache, days: Sequence[date], capital: Decimal, limits:
         first = bar_at(bars, datetime.combine(d, day_times(d, limits)[0], tzinfo=NY))
         last = flat_by_exit(bars, d, limits, after=first.ts if first else None)
         if first is not None and last is not None:
-            out[d] = cents(capital * (last.close / first.open - 1))
+            out[d] = cents(capital * (flat_by_price(last, d, limits, basis) / first.open - 1))
     return out
 
 
@@ -134,9 +140,11 @@ def overnight(row: Mapping[str, Any]) -> bool:
 
 
 def h2_same_symbol(row: Mapping[str, Any], cache: BarCache, limits: Limits,
-                   fees: FeeSchedule, missing: Missing) -> Decimal | None:
+                   fees: FeeSchedule, missing: Missing,
+                   basis: str = CLOSE) -> Decimal | None:
     """The trade's filled shares, bought at its fill, held to the flat-by exit, minus the
-    sell fees there. None without the bars, or without an exit bar after the fill."""
+    sell fees there. None without the bars, or without an exit bar after the fill. `basis`
+    prices the flat-by exit (barcache.flat_by_price)."""
     day, fill, qty = row.get("day"), row.get("fill_avg"), row.get("filled_qty")
     if not isinstance(day, date) or fill is None or not qty or overnight(row):
         return None
@@ -148,8 +156,8 @@ def h2_same_symbol(row: Mapping[str, Any], cache: BarCache, limits: Limits,
     last = flat_by_exit(bars, day, limits, after=row.get("filled_at"))
     if last is None:
         return None
-    shares = Decimal(qty)
-    return cents(shares * (last.close - fill)) - fees.sell_fees(day, shares, last.close)
+    shares, price = Decimal(qty), flat_by_price(last, day, limits, basis)
+    return cents(shares * (price - fill)) - fees.sell_fees(day, shares, price)
 
 
 def trade_excursion(row: Mapping[str, Any], cache: BarCache,
@@ -175,14 +183,17 @@ def report(source_entries: list[dict], closed: list[dict], cache: BarCache,
     for r in closed:
         x = trade_excursion(r, cache, missing) or {}
         h2 = h2_same_symbol(r, cache, limits, fees, missing)
+        h2_open = h2_same_symbol(r, cache, limits, fees, missing, OPEN)
         trades.append({"day": r.get("day"), "symbol": r.get("symbol"),
                        "approved_by": r.get("approved_by"), "net_pnl": r.get("net_pnl"),
                        "mae_r": x.get("mae_r"), "mfe_r": x.get("mfe_r"), "h2_pnl": h2,
+                       "h2_pnl_at_open": h2_open,
                        "vs_h2": (r["net_pnl"] - h2 if h2 is not None
                                  and r.get("net_pnl") is not None else None),
                        "filled_at_from": r.get("filled_at_from")})
     h1 = h1_close_to_close(cache, days, capital, missing)
     intraday = h1_intraday(cache, days, capital, limits, missing)
+    intraday_open = h1_intraday(cache, days, capital, limits, missing, OPEN)
     agent_by_day: dict[date, Decimal] = {}
     outside = []
     for r in closed:
@@ -207,6 +218,11 @@ def report(source_entries: list[dict], closed: list[dict], cache: BarCache,
                         "intervals": [asdict(i) for i in diff.intervals]},
         "h2_total": sum((t["h2_pnl"] for t in trades if t["h2_pnl"] is not None),
                         Decimal("0.00")),
+        # the sensitivity line (#363): the flat-by exit at the flat-by bar's open
+        "flat_by_open": {
+            "h1_intraday_total": sum(intraday_open.values(), Decimal("0.00")),
+            "h2_total": sum((t["h2_pnl_at_open"] for t in trades
+                             if t["h2_pnl_at_open"] is not None), Decimal("0.00"))},
         "held_overnight": sum(1 for r in closed if overnight(r)),
         "outside_days": {"trades": len(outside),
                          "net_pnl": sum((r["net_pnl"] for r in outside), Decimal("0.00"))},
@@ -239,6 +255,9 @@ def render(rep: Mapping[str, Any]) -> str:
         f"  H1 intraday, entry-window start to the flat-by (diagnostic): "
         f"{rep['h1_intraday_total']}",
         f"  H2 total over all closed trades (counted days or not): {rep['h2_total']}",
+        f"  sensitivity (#363, not used by any decision), the flat-by exit at the flat-by "
+        f"bar's open: H1 intraday {rep['flat_by_open']['h1_intraday_total']}, H2 total "
+        f"{rep['flat_by_open']['h2_total']}",
     ]
     if rep["held_overnight"]:
         lines.append(f"  {rep['held_overnight']} trades held overnight: no H2, no MAE / MFE")

@@ -42,6 +42,8 @@ request here. Pre-registered (fixed before any data, #334 section 3):
     the stop price, or the bar's open when a later bar opens below it. Target: only when a
     bar trades above it. Stop and target in the same bar: the stop. Otherwise out at the
     flat-by exit (barcache.flat_by_exit: the flat-by bar's close, 12:55 on an early close).
+    The close is kept as pre-registered (#363); the report adds B0 with the flat-by exits
+    priced at the flat-by bar's open as a sensitivity line, which no decision uses.
     Gross P&L rounded down to the cent, as tools.realized does; sell fees as in the ledger
     (evals.costs). The stop fills exactly at the stop price (or the gap's open), with no stop
     slippage, which favours B0 over the agent's real stop fills;
@@ -67,12 +69,15 @@ from pathlib import Path
 from typing import Any
 
 from evals.barcache import (
+    CLOSE,
     DEFAULT_CACHE,
     NY,
     ONE_MINUTE,
+    OPEN,
     BarCache,
     MissingBars,
     flat_by_exit,
+    flat_by_price,
     flat_by_time,
     session,
 )
@@ -206,9 +211,11 @@ class Exit:
 
 
 def simulate(bars: Sequence[CachedBar], sent_at: datetime, limit: Decimal, stop: Decimal,
-             target: Decimal, day: date,
-             limits: Limits) -> tuple[CachedBar | None, Exit | None]:
+             target: Decimal, day: date, limits: Limits,
+             basis: str = CLOSE) -> tuple[CachedBar | None, Exit | None]:
     """(the fill bar, the exit) of a long bracket sent at `sent_at` (module docstring).
+    `basis` prices a flat-by exit (barcache.flat_by_price): CLOSE, or OPEN for the
+    sensitivity line.
     (None, None) when no bar starts within ENTRY_TTL of `sent_at` (and before the flat-by),
     or that bar does not trade at or below the limit;
     (fill bar, None) when the bars hold no flat-by exit."""
@@ -226,7 +233,8 @@ def simulate(bars: Sequence[CachedBar], sent_at: datetime, limit: Decimal, stop:
         if b is not nxt and b.high > target:
             return nxt, Exit(b.ts, target, "target")
     last = flat_by_exit(bars, day, limits, after=nxt.ts)
-    return nxt, (Exit(last.ts, last.close, "flatten") if last is not None else None)
+    return nxt, (Exit(last.ts, flat_by_price(last, day, limits, basis), "flatten")
+                 if last is not None else None)
 
 
 def money(shares: int, entry: Decimal, stop: Decimal, fill: Decimal, exit_price: Decimal,
@@ -364,8 +372,11 @@ def day_state(trades: Sequence[dict], sent: int, at: datetime) -> DayState:
 
 def run(entries: list[dict], cache: BarCache, limits: Limits, fees: FeeSchedule, *,
         per_cycle: int = PER_CYCLE, max_decisions: int = MAX_DECISIONS,
-        fill: str = ALLOWANCE, median_slippage: Decimal | None = None) -> Result:
-    """B0 over every recorded cycle scan (module docstring)."""
+        fill: str = ALLOWANCE, median_slippage: Decimal | None = None,
+        basis: str = CLOSE) -> Result:
+    """B0 over every recorded cycle scan (module docstring); `basis` prices the flat-by
+    exits (CLOSE, or OPEN for the sensitivity line). The basis changes no trade, only the
+    flat-by exits' prices: nothing enters after the flat-by."""
     chosen = picks(entries, limits, per_cycle=per_cycle, max_decisions=max_decisions)
     res = Result(days=chosen.days, cycles=chosen.cycles)
     if chosen.capped:
@@ -378,7 +389,7 @@ def run(entries: list[dict], cache: BarCache, limits: Limits, fees: FeeSchedule,
             day_trades, sent, current = [], 0, day
         res.evaluated.add((day, symbol))
         trade, why = _evaluate(symbol, day, at, cache, limits, fees, gates, day_trades,
-                               sent, res, fill, median_slippage)
+                               sent, res, fill, median_slippage, basis)
         if why == "sent":
             sent += 1
         elif why is not None:
@@ -391,8 +402,8 @@ def run(entries: list[dict], cache: BarCache, limits: Limits, fees: FeeSchedule,
 
 def _evaluate(symbol: str, day: date, at: datetime, cache: BarCache, limits: Limits,
               fees: FeeSchedule, gates: Mapping, day_trades: Sequence[dict], sent: int,
-              res: Result, fill: str,
-              median_slippage: Decimal | None) -> tuple[dict | None, str | None]:
+              res: Result, fill: str, median_slippage: Decimal | None,
+              basis: str = CLOSE) -> tuple[dict | None, str | None]:
     """One B0 decision: (the trade or None, why no trade, or "sent" for a sent order)."""
     try:
         bars = cache.minute(symbol, day)
@@ -417,7 +428,7 @@ def _evaluate(symbol: str, day: date, at: datetime, cache: BarCache, limits: Lim
         reasons = verdict.get("reasons") or ["blocked"]
         return None, f"risk_check: {str(reasons[0])[:100]}"
     shares = int(sized["shares"])
-    fill_bar, out = simulate(bars, at, entry + allowance, stop, target, day, limits)
+    fill_bar, out = simulate(bars, at, entry + allowance, stop, target, day, limits, basis)
     if fill_bar is None:
         res.refuse("sent, no fill: the next bar did not trade at or below the limit")
         return None, "sent"
@@ -489,6 +500,10 @@ def report(entries: list[dict], closed: list[dict], cache: BarCache, limits: Lim
     worst = run(entries, cache, limits, fees, **args)
     typical = run(entries, cache, limits, fees, fill=MEDIAN, median_slippage=median, **args)
     agent = agent_candidates(entries)
+    # the sensitivity line (#363): the same B0 with its flat-by exits at the bar's open
+    worst_open = run(entries, cache, limits, fees, basis=OPEN, **args)
+    typical_open = run(entries, cache, limits, fees, fill=MEDIAN, median_slippage=median,
+                       basis=OPEN, **args)
     return {"days": worst.days, "cycles": worst.cycles, "per_cycle": per_cycle,
             "max_decisions": max_decisions, "evaluated": len(worst.evaluated),
             "limits": {"max_loss_per_trade": limits.max_loss_per_trade,
@@ -504,7 +519,32 @@ def report(entries: list[dict], closed: list[dict], cache: BarCache, limits: Lim
             "vs_agent_at_allowance": compare(closed, worst, agent, **kw),
             "vs_agent_at_median": (compare(closed, typical, agent, **kw)
                                    if median is not None else None),
+            "flat_by_open": {
+                "allowance": _totals(worst_open.trades),
+                "median_fill": _totals(typical_open.trades),
+                "flatten_exits": sum(1 for t in worst.trades
+                                     if t["exit_reason"] == "flatten"),
+                "vs_agent_at_allowance": compare(closed, worst_open, agent, **kw),
+                "vs_agent_at_median": (compare(closed, typical_open, agent, **kw)
+                                       if median is not None else None)},
             "missing": sorted(worst.missing)}
+
+
+def sensitivity(fo: Mapping[str, Any]) -> list[str]:
+    """The sensitivity line (#363): B0 with its flat-by exits at the flat-by bar's open."""
+    def c(v: object) -> str:
+        return "-" if v is None else str(v)
+
+    def gap(v: Mapping[str, Any] | None) -> str:
+        return "-" if v is None else c(v["mean_r_difference"])
+
+    a, m = fo["allowance"], fo["median_fill"]
+    return [f"Sensitivity (#363, not used by any decision): B0's {fo['flatten_exits']} flat-by "
+            "exits at the flat-by bar's open instead of its close:",
+            f"  at the allowance: net P&L {a['net_pnl']}, mean R {c(a['mean_r'])}; agent - B0 "
+            f"{gap(fo['vs_agent_at_allowance'])}",
+            f"  at the agent's median fill: net P&L {m['net_pnl']}, mean R "
+            f"{c(m['mean_r'])}; agent - B0 {gap(fo['vs_agent_at_median'])}"]
 
 
 def render(rep: Mapping[str, Any]) -> str:
@@ -541,6 +581,7 @@ def render(rep: Mapping[str, Any]) -> str:
              "Agent vs B0 (decision 4):",
              vs(rep["vs_agent_at_median"], "B0 at the agent's median fill (like for like)"),
              vs(rep["vs_agent_at_allowance"], "B0 at the allowance (worst case for B0)"),
+             *sensitivity(rep["flat_by_open"]),
              "Why B0 did not trade:"]
     lines += [f"  {n}  {why}" for why, n in rep["refused"].items()] or ["  -"]
     lines.append("B0 trades (fills at the allowance):")

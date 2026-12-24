@@ -360,7 +360,11 @@ def test_the_command_writes_both_files_and_exits_3_while_bars_are_missing(tmp_pa
     assert "bar files are missing" in text and "None |" not in text
     assert "| all |" in text and "| ivan |" in text
     assert "not met (n 1 < 100)" in text
+    assert "Sensitivity (#363)" in text and "section 7 tests the close" in text
     data = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    assert set(data["subsets"]["all"]["b0"]["flat_by_open"]) >= {"allowance", "median_fill"}
+    assert set(data["subsets"]["all"]["benchmarks"]["flat_by_open"]) == {
+        "h1_intraday_total", "h2_total"}
     assert data["week"] == {"start": "2026-12-23", "end": "2026-12-29"}
     assert data["subsets"]["all"]["since_start"]["trades"] == 1
     assert data["subsets"]["ivan"]["since_start"]["trades"] == 0

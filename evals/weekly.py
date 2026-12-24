@@ -12,7 +12,9 @@ No model call: the "In short" line is a fixed sentence over recorded numbers.
 Sections: 1 activity; 2 the week's closed trades; 3 since the start; 4 the agent vs B0, H1
 and H2; 5 the open questions (#314, #315, #269, #297); 6 blocks; 7 the go-live checklist
 (decision 4, each test met or not with its number, never met while n < 100); 8 cost coverage
-at live size. Every measure is shown for all trades and for the ivan-approved ones
+at live size. Section 4 also shows B0, SPY intraday and H2 with their flat-by exits at the
+flat-by bar's open, a sensitivity line (#363): every test uses the pre-registered close.
+Every measure is shown for all trades and for the ivan-approved ones
 (decision 1). The $500 drawdown (decision 3) is flagged here; the pause is manual until
 #356.
 """
@@ -457,12 +459,12 @@ def report(entries: list[dict], records: Mapping[str, dict], ledger: Ledger,
             "since_start": stats,
             "b0": {k: b0[k] for k in ("allowance", "median_fill", "median_slippage",
                                       "vs_agent_at_median", "vs_agent_at_allowance",
-                                      "assumed_gates", "evaluated")},
+                                      "assumed_gates", "evaluated", "flat_by_open")},
             "b0_fill_tested": "median" if b0["vs_agent_at_median"] else "allowance",
             "benchmarks": {k: bench[k] for k in ("agent_total", "h1_total", "h1_days",
                                                  "daily_vs_h1", "h1_intraday_total",
                                                  "h2_total", "outside_days",
-                                                 "held_overnight")},
+                                                 "held_overnight", "flat_by_open")},
             "checklist": checklist(stats, vs_b0, bool(b0["missing"]), bench, blk)}
         out["missing"] |= set(b0["missing"]) | set(bench["missing"])
         if who == "all":
@@ -577,6 +579,16 @@ def render(rep: Mapping[str, Any]) -> str:
                      _c(dv["mean"]), bm["h1_intraday_total"], bm["h2_total"]])
     lines += _table(["subset", "mean R - B0", "agent vs SPY close-to-close",
                      "mean daily diff vs SPY", "SPY intraday (diagnostic)", "H2 total"], rows)
+    rows = []
+    for who, s in rep["subsets"].items():
+        fo, bo = s["b0"]["flat_by_open"], s["benchmarks"]["flat_by_open"]
+        v = fo["vs_agent_at_median"] or fo["vs_agent_at_allowance"]
+        rows.append([who, f"{_c(v['mean_r_difference'])} (B0 at the {s['b0_fill_tested']})",
+                     bo["h1_intraday_total"], bo["h2_total"]])
+    lines += ["", "Sensitivity (#363): the same with every flat-by exit at the flat-by bar's "
+              "open instead of its close. A diagnostic only: section 7 tests the close, as "
+              "pre-registered.", ""]
+    lines += _table(["subset", "mean R - B0", "SPY intraday", "H2 total"], rows)
     lines += ["", "For the ivan subset, B0 and SPY still run over every candidate and every "
               "counted day, including auto_paper's; only the agent's side is restricted."]
     oq = rep["open_questions"]

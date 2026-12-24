@@ -8,7 +8,7 @@ from decimal import Decimal
 import pytest
 
 import evals.baseline as b0
-from evals.barcache import MINUTE, NY, Bar, BarCache
+from evals.barcache import MINUTE, NY, OPEN, Bar, BarCache
 from evals.costs import CONFIG_DIR, EXAMPLE_NAME, load_fees
 from tests.evals_helpers import write_copy
 from tools.config import load_limits
@@ -434,3 +434,40 @@ def test_the_command_refuses_when_trading_is_off(tmp_path, monkeypatch, capsys):
     path = write_copy(tmp_path / "copy", [])
     assert b0.main(["--journal", str(path), "--config", str(EXAMPLE)]) == 2
     assert "trading_enabled is not true" in capsys.readouterr().err
+
+
+# ---- the flat-by exit at the bar's open: the sensitivity line (#363) -----------------
+
+def test_the_open_basis_prices_only_a_flat_by_bar_exit_at_its_open():
+    rows = [bar(TUE, "10:01", 100, 100, 100, 100), bar(TUE, "15:55", 100.2, 100.6, 100.1, 100.5)]
+    args = (bars_of(rows), ny(TUE, "10:00", 3), D("100.10"), D("99.00"), D("102.00"), TUE,
+            limits())
+    assert b0.simulate(*args)[1] == b0.Exit(ny(TUE, "15:55"), D("100.5"), "flatten")
+    assert b0.simulate(*args, OPEN)[1] == b0.Exit(ny(TUE, "15:55"), D("100.2"), "flatten")
+    # no flat-by bar: the last bar's close already is the price at the flat-by, both ways
+    rows = [bar(TUE, "10:01", 100, 100, 100, 100), bar(TUE, "15:54", 100.2, 100.6, 100.1, 100.5)]
+    args = (bars_of(rows),) + args[1:]
+    assert b0.simulate(*args, OPEN)[1] == b0.Exit(ny(TUE, "15:54"), D("100.5"), "flatten")
+    # a stop is priced the same on both
+    rows = [bar(TUE, "10:01", 100, 100, 100, 100), bar(TUE, "10:02", 98.2, 98.5, 98, 98.4)]
+    args = (bars_of(rows),) + args[1:]
+    assert b0.simulate(*args, OPEN) == b0.simulate(*args)
+
+
+def test_the_report_adds_b0_with_flat_by_exits_at_the_open(cache, fixed_plan):
+    cache.save(MINUTE, "AAA", TUE, [bar(TUE, "10:01", 100, 100.5, 100, 100.4),
+                                    bar(TUE, "15:55", 100.3, 100.9, 100.2, 100.8)])
+    rep = b0.report([scan(ny(TUE, "10:00", 3), "AAA")], [], cache, limits(), fees(),
+                    resamples=50)
+    f = fees()
+    close = b0.money(29, D("100.00"), D("99.00"), D("100.10"), D("100.8"), TUE, f)
+    at_open = b0.money(29, D("100.00"), D("99.00"), D("100.10"), D("100.3"), TUE, f)
+    assert rep["trades"][0]["exit"] == D("100.8")  # the pre-registered close still counts
+    assert rep["allowance"]["net_pnl"] == close[1]
+    fo = rep["flat_by_open"]
+    assert (fo["flatten_exits"], fo["allowance"]["net_pnl"], fo["allowance"]["mean_r"]) == (
+        1, at_open[1], at_open[2])
+    assert fo["vs_agent_at_median"] is None  # no agent fill, no median line
+    text = b0.render(rep)
+    assert "Sensitivity (#363, not used by any decision): B0's 1 flat-by exits" in text
+    assert f"at the allowance: net P&L {at_open[1]}, mean R {at_open[2]}" in text
