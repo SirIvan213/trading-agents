@@ -64,7 +64,7 @@ def record(rid, action="PASS", plans=(), pid=None, forced: str | None = None,
     """A decision record shaped like pipeline/records.py's: forced_pass is the Trader's
     reason code ("fatal_bear", "analyst_failed", "no_plans") or None."""
     return {"run_id": rid, "symbol": "AAA", "checked_at": (start or ny("10:00")).isoformat(),
-            "exit_plans": list(plans),
+            "exit_plans": list(plans), "analysts": {"technical": {"run": {"ok": True}}},
             "timings_ms": dict(zip(ps.TIMINGS, timings, strict=True)),
             "debate": {"fatal": fatal_debate},
             "trader": {"action": action, "plan_id": pid, "forced_pass": forced}}

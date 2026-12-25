@@ -87,7 +87,9 @@ def cache(tmp_path) -> BarCache:
 @pytest.fixture
 def journal(cache):
     """Today's shape (AAA), #396's after the gate (BBB) and before the AI (CCC), a fatal
-    Bear PASS with a plan B0's rule takes (DDD), and an every-plan-extended PASS (EEE)."""
+    Bear PASS with a plan B0's rule takes (DDD), and an every-plan-extended PASS (EEE).
+    CCC's gate refused session_low live while the cached bars give one: the live feed and
+    the cache can differ, which is what the check measures for a pre-AI PASS."""
     before, after, pre = (fixture("pass_no_plan_before_386"),
                           fixture("pass_no_plan_after_386"), fixture("pass_pre_ai"))
     fatal = {**copy.deepcopy(before), "run_id": "0000000000000a04", "symbol": "DDD",
@@ -145,6 +147,15 @@ def test_the_classifier_s_rules():
     assert cl.is_pre_ai([], pre) and cl.is_pre_ai([{"status": "pass", "pre_ai": True}], None)
     assert not cl.is_pre_ai([{"status": "pass"}], rec)
     assert not cl.gate_no_plans({**pre, "analysts": {"technical": {}}})
+    # no finished technical run in the record: the empty ledger is not the tools' verdict
+    for analysts in ({}, {"technical": {}}, {"technical": {"run": None}},
+                     {"technical": {"run": {"ok": None}}}):
+        assert cl.pass_group({**rec, "analysts": analysts}, "fatal_bear",
+                             pre_ai=False) == cl.FATAL_BEAR
+    # a ledger the rule cannot read is not "no plan": its extension is unknown
+    unread = {**plan(), "labels": None}
+    assert cl.pass_group({**rec, "exit_plans": [unread]}, "fatal_bear",
+                         pre_ai=False) == cl.EXTENDED
 
 
 def test_whether_plan_exit_was_asked_for_a_setup():
@@ -158,6 +169,10 @@ def test_whether_plan_exit_was_asked_for_a_setup():
     assert cl.asked(after, "orb", "or_low", pre_ai=False) == "yes"
     assert cl.asked(pre, "level", "session_low", pre_ai=True) == "yes"  # the gate's attempts
     assert cl.asked(pre, "level", "session_high", pre_ai=True) == "no"
+    # an attempt refused as a bad request was never planned: not asked
+    bad = copy.deepcopy(after)
+    bad["plan_attempts"][1] |= {"error": True, "reason": "call get_bars first"}
+    assert cl.asked(bad, "level", "vwap", pre_ai=False) == "no"
 
 
 # ---- B0's menu at the decision time ---------------------------------------------------
@@ -195,9 +210,45 @@ def test_b0_s_menu_finds_a_level_plan_the_ledger_lacked(journal, cache):
     assert rep["same_ledger"]["candidates"] == 1
     text = ps.render(rep)
     assert "B0's menu at the agents' decision time" in text
+    assert "by group: PASS: no plan, before the AI 1 plans (filled 1" in text
+    assert "measures the live feed against the cached bars" in text
     assert "Too small to conclude anything: 3 filled plans, fewer than 40." in text
     assert "Also 1 PASSes the plan gate decided before the AI" in text
     assert "level/session_low 99.19 98.86 0.33 x1.00 asked unknown filled" in text
+
+
+def test_the_pick_is_sent_at_the_decision_s_end_not_its_menu_time(journal, cache):
+    entries, records = journal
+    rec = records["0000000000000a01"]  # AAA: menu at 10:29:03
+    rec["timings_ms"] = {"analysts": 30_000, "debate": 40_000, "trader": 5_000}
+    rows = {r["symbol"]: r for r in ps.decisions(entries, records)}
+    assert rows["AAA"]["menu_at"] == ny("10:29", 3)
+    assert rows["AAA"]["menu_sent_at"] == ny("10:30", 17)  # 10:29:02 + 75 s
+    item = ps.menu_pick(rows["AAA"], rec, cache, limits(), fees())
+    # sent at 10:30:17, the next bar starts 10:35 and stays above the limit: no fill (a
+    # send at the menu's time would have filled on the 10:30 bar)
+    assert item["found"]["structure"] == "session_low"
+    assert item["replay"]["outcome"] == "no fill"
+
+
+def test_a_post_ai_record_without_a_packet_time_has_no_menu_time():
+    rec = {**fixture("pass_no_plan_after_386"), "debate": None}
+    assert ps.menu_time(rec, [], pre_ai=False) is None
+    assert ps.menu_time(fixture("pass_pre_ai"), [], pre_ai=True) == ny("10:29", 3)
+    assert ps.menu_time(None, [{"pre_ai": True, "checked_at": ny("10:29", 9).isoformat()}],
+                        pre_ai=True) == ny("10:29", 9)
+
+
+def test_the_report_with_the_check_is_json(journal, cache):
+    from evals.source import to_json
+    entries, records = journal
+    data = json.loads(to_json(ps.report(entries, records, cache, limits(), fees(),
+                                        resamples=50)))
+    mc = data["menu_check"]
+    assert mc["no_plan"]["with_b0_plan"] == 3 and mc["missing"] == []
+    assert mc["no_plan"]["group_stats"][cl.PRE_AI]["filled"] == 1
+    found = next(i for i in mc["rows"] if i["symbol"] == "AAA")
+    assert found["found"]["entry"] == "99.19" and found["at"].startswith("2026-12-29T10:29")
 
 
 def test_the_menu_uses_only_the_bars_completed_by_the_decision_time(journal, cache):

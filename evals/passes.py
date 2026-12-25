@@ -114,16 +114,20 @@ REPLAYED_AS_TRADED = ("sent", "no order: price moved", "refused at the re-check:
 _plans = readable_plans
 
 
-def menu_time(record: Mapping[str, Any] | None,
-              entries: Sequence[Mapping[str, Any]]) -> datetime | None:
-    """The decision's time for B0's menu (#387): the packet's as_of (debate.as_of), else the
-    plan gate's checked_at (a pre-AI PASS), else a pre-AI pass entry's checked_at."""
-    if isinstance(record, Mapping):
-        for part in ("debate", "plan_gate"):
-            got = record.get(part)
-            key = "as_of" if part == "debate" else "checked_at"
-            if isinstance(got, Mapping) and aware(got.get(key)) is not None:
-                return aware(got.get(key))
+def menu_time(record: Mapping[str, Any] | None, entries: Sequence[Mapping[str, Any]], *,
+              pre_ai: bool) -> datetime | None:
+    """The decision's time for B0's menu (#387): the packet's as_of (debate.as_of); for a
+    pre-AI PASS, which has no packet, the plan gate's checked_at, else its pass entry's
+    checked_at. A post-AI record without a debate has no decision time here (its plan_gate
+    time is before the analysts ran)."""
+    debate = record.get("debate") if isinstance(record, Mapping) else None
+    if isinstance(debate, Mapping) and aware(debate.get("as_of")) is not None:
+        return aware(debate.get("as_of"))
+    if not pre_ai:
+        return None
+    gate = record.get("plan_gate") if isinstance(record, Mapping) else None
+    if isinstance(gate, Mapping) and aware(gate.get("checked_at")) is not None:
+        return aware(gate.get("checked_at"))
     return next((aware(e.get("checked_at")) for e in entries if e.get("pre_ai") is True
                  and aware(e.get("checked_at")) is not None), None)
 
@@ -200,7 +204,7 @@ def decisions(entries: Iterable[dict], records: Mapping[str, dict]) -> list[dict
         rule_plan, rule_why = choose(plans) if plans else (
             None, "no record" if rec is None else "no valid plan")
         pre_ai = action == "PASS" and is_pre_ai(es, rec)
-        at = menu_time(rec, es)
+        at = menu_time(rec, es, pre_ai=pre_ai)
         if action == "BUY":
             group = "BUY"
             sent = any(e.get("client_order_id") in submitted for e in es
@@ -440,8 +444,12 @@ def _menu_summary(items: Sequence[dict], **kw) -> dict:
             "by_group": {g: sum(1 for i in items if i["group"] == g)
                          for g in dict.fromkeys(i["group"] for i in items)},
             "with_b0_plan": len(found),
-            "not_known": sum(1 for i in items if i["replay"]["outcome"] == "bars missing"
+            "not_known": sum(1 for i in items if i["replay"]["outcome"] in UNKNOWN
                              or i["replay"].get("why") == NO_TIME),
+            "group_stats": {g: {k: v for k, v in _group_stats(
+                [i for i in found if i["group"] == g], **kw).items()
+                if k in ("decisions", "filled", "mean_r")}
+                for g in dict.fromkeys(i["group"] for i in items)},
             **{k: stats[k] for k in ("filled", "mean_r", "win_rate", "intervals",
                                      "outcomes")},
             "by_setup": {k: _group_stats([i for i in found if i["found"]["kind"] == k], **kw)
@@ -570,9 +578,13 @@ def render(rep: Mapping[str, Any]) -> str:
 def _menu_lines(name: str, m: Mapping[str, Any], min_sample: int) -> list[str]:
     groups = ", ".join(f"{g} {n}" for g, n in m["by_group"].items()) or "none"
     lines = [f"  {name}: {m['passes']} ({groups}). B0's menu found a plan in "
-             f"{m['with_b0_plan']}; {m['not_known']} not known (bars missing or no decision "
-             f"time). Filled {m['filled']}, mean R {_c(m['mean_r'])}, win rate "
-             f"{_c(m['win_rate'])}, {_ci(m['intervals'])}."]
+             f"{m['with_b0_plan']}; {m['not_known']} not known (bars missing, no flat-by "
+             f"exit or no decision time). Filled {m['filled']}, mean R {_c(m['mean_r'])}, "
+             f"win rate {_c(m['win_rate'])}, {_ci(m['intervals'])}."]
+    if len(m["group_stats"]) > 1:
+        lines.append("    by group: " + "; ".join(
+            f"{g} {s['decisions']} plans (filled {s['filled']}, mean R {_c(s['mean_r'])})"
+            for g, s in m["group_stats"].items()))
     if m["with_b0_plan"]:
         lines.append("    outcomes: " + ", ".join(f"{k} {v}" for k, v in
                                                   m["outcomes"].items()))
@@ -595,6 +607,11 @@ def render_menu_check(mc: Mapping[str, Any]) -> list[str]:
              "completed by the decision's time, its pick replayed from the decision's end:"]
     lines += _menu_lines("No-plan PASSes", mc["no_plan"], mc["min_sample"])
     lines += _menu_lines("Every-plan-extended PASSes", mc["extended"], mc["min_sample"])
+    if any(i["group"] == PRE_AI for i in mc["rows"]):
+        lines.append("  A pre-AI PASS is checked at the plan gate's time, sent with no "
+                     "analyst or debate latency, and the gate already asked plan_exit for the "
+                     "whole menu: a plan found there measures the live feed against the "
+                     "cached bars, not the AI.")
     if any(i["found"] is not None and i["asked"] == "unknown" for i in mc["rows"]):
         lines.append("  \"unknown\": the record is from before #386, so no plan_exit attempt is "
                      "recorded (the technical report's text is not read).")

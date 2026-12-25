@@ -56,7 +56,7 @@ from pathlib import Path
 from typing import Any
 
 from evals.barcache import NY, session
-from evals.classify import CHOSEN, EXTENDED, NO_PLAN, is_pre_ai, pass_group
+from evals.classify import CHOSEN, EXTENDED, NO_PLAN, is_pre_ai, pass_group, technical_ok
 from evals.costs import load_fees
 from evals.source import EvalsError, aware, dec, load, to_json, write_text
 from evals.trades import Ledger, build
@@ -203,8 +203,10 @@ def pass_why(record: Mapping | None, code: object) -> str:
     if group == EXTENDED:
         return "every plan extended (tools)"
     if group == CHOSEN:
-        return "chosen PASS with a plan to buy" if isinstance(record, Mapping) \
-            else "chosen PASS (no record)"
+        if not isinstance(record, Mapping):
+            return "chosen PASS (no record)"
+        return "chosen PASS with a plan to buy" if technical_ok(record) is True \
+            else "chosen PASS (no finished technical run recorded)"
     return f"forced: {code}"
 
 

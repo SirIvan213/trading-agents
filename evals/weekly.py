@@ -34,7 +34,7 @@ from evals import benchmarks
 from evals.barcache import DEFAULT_CACHE, NY, BarCache
 from evals.baseline import MAX_DECISIONS, PER_CYCLE, cycle_scans
 from evals.baseline import report as b0_report
-from evals.classify import is_pre_ai
+from evals.classify import is_pre_ai, technical_ok
 from evals.costs import Costs, FeeSchedule, load_costs, load_fees
 from evals.source import REPO, EvalsError, Source, aware, dec, load, to_json, write_text
 from evals.stats import ledger_stats
@@ -175,6 +175,8 @@ def tool_settled(record: Mapping[str, Any] | None) -> bool | None:
     extended or unknown (trader.md's mandatory PASS). None without a record."""
     if not isinstance(record, Mapping):
         return None
+    if technical_ok(record) is False:
+        return False  # an empty ledger from a technical run that did not finish
     plans = record.get("exit_plans")
     if not isinstance(plans, list) or not plans:
         return True
@@ -552,7 +554,7 @@ def render(rep: Mapping[str, Any]) -> str:
         ["decisions", a["decisions"]], ["BUY", a["buy"]], ["PASS", a["pass"]],
         ["forced PASS", a["forced_pass"]],
         ["no plan before the AI (#297, not decisions)", a.get("pre_ai", 0)],
-        ["settled by tools before any model (#297)",
+        ["settled by the tools after the AI ran (#297)",
          f"{a['tool_settled']} ({a['tool_settled_tokens']} tokens)"],
         ["tokens (cap per day)", f"{a['tokens']} (max day {a['tokens_max_day']} of "
                                  f"{a['token_cap']})"],

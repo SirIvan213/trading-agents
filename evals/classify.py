@@ -9,17 +9,18 @@ The groups, first match wins:
     could plan, so no model ran. Journaled as a PASS with `pre_ai: true`; its record has
     `plan_gate.status` "no_plans", no analysts and no debate. Not a decision under rule 6:
     the reports keep it out of their decision counts and show it on its own line;
-  - NO_PLAN, "PASS: no plan (tools)": the technical run finished and the ledger
-    (`exit_plans`) holds no plan, whatever the forced_pass code (fatal_bear, no_plans or
-    none). plan_exit refused every setup the analyst asked for, so the tools settled it;
-  - EXTENDED, "PASS: every plan extended (tools)": the ledger holds plans, but every one's
-    labels say extended true or null, so trader.md's mandatory PASS applies and B0's rule
-    (evals.baseline.choose) takes none;
+  - NO_PLAN, "PASS: no plan (tools)": the record says the technical run finished (its
+    run's ok is true) and the ledger (`exit_plans`) is empty, whatever the forced_pass code
+    (fatal_bear, no_plans or none). plan_exit refused every setup the analyst asked for, so
+    the tools settled it;
+  - EXTENDED, "PASS: every plan extended (tools)": the technical run finished and the ledger
+    holds plans, but no plan B0's rule (evals.baseline.choose) can take: every one's labels
+    say extended true or null (trader.md's mandatory PASS), or cannot be read;
   - otherwise by the code: FATAL_BEAR (fatal_bear), FORCED (any other code, such as
     analyst_failed) or CHOSEN (no code: the Trader chose to PASS on a plan it could buy).
-A technical run that did not finish (`ok` false) leaves an empty ledger that says nothing
-about the tools: those PASSes keep their code's group. A PASS without a record is grouped
-by its journal entry's code alone.
+A technical run that did not finish (`ok` false), or that the record does not show, leaves a
+ledger that says nothing about the tools: those PASSes keep their code's group, and so does a
+PASS without a record.
 """
 from __future__ import annotations
 
@@ -34,8 +35,6 @@ EXTENDED = "PASS: every plan extended (tools)"
 FATAL_BEAR = "PASS: fatal Bear"
 FORCED = "PASS: forced (other)"
 CHOSEN = "PASS"
-PASS_GROUPS = (CHOSEN, FATAL_BEAR, FORCED, NO_PLAN, EXTENDED, PRE_AI)
-TOOLS_SETTLED = (NO_PLAN, EXTENDED)  # decisions the tools settled after the AI ran
 SETUPS = ("orb", "level")
 GATE_NO_PLANS = "no_plans"  # pipeline/plan_gate.py NO_PLANS
 
@@ -55,15 +54,17 @@ def readable_plans(record: Mapping[str, Any] | None) -> list[dict]:
     return out
 
 
-def technical_failed(record: Mapping[str, Any] | None) -> bool:
-    """True when the record says the technical run did not finish (its run's ok is false):
-    its ledger is empty because the report did not validate, not because the tools refused."""
+def technical_ok(record: Mapping[str, Any] | None) -> bool | None:
+    """The technical run's ok flag as the record gives it: True (it finished), False (it
+    did not: its ledger is empty because the report did not validate, not because the tools
+    refused), or None (the record does not show the run)."""
     if not isinstance(record, Mapping):
-        return False
+        return None
     analysts = record.get("analysts")
     tech = analysts.get("technical") if isinstance(analysts, Mapping) else None
     run = tech.get("run") if isinstance(tech, Mapping) else None
-    return isinstance(run, Mapping) and run.get("ok") is False
+    ok = run.get("ok") if isinstance(run, Mapping) else None
+    return ok if isinstance(ok, bool) else None
 
 
 def gate_no_plans(record: Mapping[str, Any] | None) -> bool:
@@ -87,11 +88,11 @@ def pass_group(record: Mapping[str, Any] | None, code: object, *, pre_ai: bool) 
     """The PASS's group (module docstring)."""
     if pre_ai:
         return PRE_AI
-    if isinstance(record, Mapping) and not technical_failed(record):
-        plans = readable_plans(record)
-        if not plans:
+    if isinstance(record, Mapping) and technical_ok(record) is True:
+        ledger = record.get("exit_plans")
+        if not ledger:
             return NO_PLAN
-        if not any(p["labels"].get("extended") is False for p in plans):
+        if not any(p["labels"].get("extended") is False for p in readable_plans(record)):
             return EXTENDED
     return FATAL_BEAR if code == "fatal_bear" else FORCED if code else CHOSEN
 
@@ -114,7 +115,8 @@ def asked(record: Mapping[str, Any] | None, setup: str, structure: str, *,
           pre_ai: bool) -> str:
     """Whether the setup (orb, or a level by its price_levels name) was asked of plan_exit:
     "yes", "no", or "unknown" when nothing code-written says (a record from before #386 with
-    no ledger plan of that setup). For a pre-AI PASS the asker is the plan gate."""
+    no ledger plan of that setup). For a pre-AI PASS the asker is the plan gate. An attempt
+    refused as a bad request (`error` true) was never planned, so it does not count."""
     def same(setup_: object, structure_: object) -> bool:
         return setup_ == setup and (setup == "orb" or structure_ == structure)
     tries = attempts(record, pre_ai=pre_ai)
@@ -123,5 +125,5 @@ def asked(record: Mapping[str, Any] | None, setup: str, structure: str, *,
         return "yes"
     if tries is None:
         return "unknown"
-    return "yes" if any(same(a.get("setup"), a.get("structure_level")) for a in tries) \
-        else "no"
+    return "yes" if any(same(a.get("setup"), a.get("structure_level")) for a in tries
+                        if a.get("error") is not True) else "no"

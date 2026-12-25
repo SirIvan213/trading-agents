@@ -13,7 +13,7 @@
     "fundamentals": {
       "report": {
         "agent": "fundamentals",
-        "symbol": "AAA",
+        "symbol": "BBB",
         "stance": "neutral",
         "confidence": 0.5,
         "evidence": [],
@@ -42,7 +42,7 @@
     "sentiment": {
       "report": {
         "agent": "sentiment",
-        "symbol": "AAA",
+        "symbol": "BBB",
         "stance": "neutral",
         "confidence": 0.5,
         "evidence": [],
@@ -71,7 +71,7 @@
     "technical": {
       "report": {
         "agent": "technical",
-        "symbol": "AAA",
+        "symbol": "BBB",
         "stance": "neutral",
         "confidence": 0.5,
         "evidence": [],
@@ -101,7 +101,7 @@
   "packet_ok": true,
   "exit_plans": [],
   "debate": {
-    "symbol": "AAA",
+    "symbol": "BBB",
     "as_of": "2026-12-29T10:29:03-05:00",
     "rounds_planned": 2,
     "rounds_run": 1,
@@ -117,7 +117,7 @@
     "skip_reason": null
   },
   "trader": {
-    "symbol": "AAA",
+    "symbol": "BBB",
     "action": "PASS",
     "plan_id": null,
     "confidence": 0.0,
@@ -166,6 +166,34 @@
     "status": "plans",
     "reason": "plan_exit made a plan",
     "checked_at": "2026-12-29T10:29:02-05:00",
-    "attempts": []
+    "attempts": [
+      {
+        "setup": "orb",
+        "structure_level": "or_low",
+        "reward_multiple": null,
+        "ok": false,
+        "error": false,
+        "reason": "entry must be above structure (long only)",
+        "plan_id": null
+      },
+      {
+        "setup": "level",
+        "structure_level": "session_low",
+        "reward_multiple": null,
+        "ok": true,
+        "error": false,
+        "reason": null,
+        "plan_id": null
+      },
+      {
+        "setup": "level",
+        "structure_level": "vwap",
+        "reward_multiple": null,
+        "ok": false,
+        "error": false,
+        "reason": "entry must be above structure (long only)",
+        "plan_id": null
+      }
+    ]
   }
 }

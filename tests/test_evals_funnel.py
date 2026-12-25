@@ -45,8 +45,11 @@ def plan(pid="plan-1", extended=False, risk="1.40", as_of: datetime | None = Non
             "labels": {"extended": extended, "suggested_multiple": "1"}}
 
 
+FINISHED = {"technical": {"run": {"ok": True}}}  # the technical run finished
+
+
 def record(rid, action="PASS", plans=(), pid=None, forced=None) -> dict:
-    return {"run_id": rid, "exit_plans": list(plans),
+    return {"run_id": rid, "exit_plans": list(plans), "analysts": FINISHED,
             "trader": {"action": action, "plan_id": pid, "forced_pass": forced}}
 
 
@@ -121,7 +124,9 @@ def test_the_reasons_a_pass_and_an_unsent_buy_are_lost():
                                         "nn")} == {
         "f": "forced: fatal_bear", "a": "forced: analyst_failed",
         "x": "every plan extended (tools)", "c": "chosen PASS with a plan to buy",
-        "norec": "no plan (tools)", "gone": "chosen PASS (no record)",
+        # no technical run in the record: its empty ledger is not the tools' verdict
+        "norec": "chosen PASS (no finished technical run recorded)",
+        "gone": "chosen PASS (no record)",
         "nf": "no plan (tools)", "nn": "no plan (tools)"}
     assert {k: rows[k]["why"] for k in buys} == {
         "pm": "no order: price moved", "pos": "no order: the one-position limit",
@@ -198,7 +203,8 @@ def copy_with_a_trade(tmp_path):
                entry("pass", "p", "AMD", forced_pass="fatal_bear"), *t]
     records = [{"run_id": rid, "exit_plans": [plan()],
                 "trader": {"action": "BUY", "plan_id": "plan-1", "forced_pass": None}},
-               {"run_id": "p", "exit_plans": [], "trader": {"action": "PASS",
+               {"run_id": "p", "exit_plans": [], "analysts": FINISHED,
+                "trader": {"action": "PASS",
                                                             "forced_pass": "fatal_bear"}}]
     return write_copy(tmp_path / "copy", entries, records)
 
