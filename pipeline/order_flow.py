@@ -182,9 +182,10 @@ def _expires_at(plan: ExitPlanRecord, max_age_s: int) -> str | None:
         return None
 
 
-def _window_end(now: datetime, limits: object) -> datetime:
+def gate_window_end(now: datetime, limits: object) -> datetime:
     """Today's flat-by in New York (12:55 on an early close): the end of an intraday trade.
-    On a day the calendar cannot answer, `now` (risk_check blocks that day anyway)."""
+    On a day the calendar cannot answer, `now` (risk_check blocks that day anyway). The
+    event pre-check before the analysts uses the same window (#230)."""
     day = now.astimezone(NY).date()
     try:
         flat = day_times(day, limits)[2]  # type: ignore[arg-type]
@@ -272,7 +273,7 @@ def propose(
     gate: dict | None = None
     if events is not None:
         try:
-            gate = events(plan.symbol, now, _window_end(now, limits))
+            gate = events(plan.symbol, now, gate_window_end(now, limits))
         except Exception as exc:  # noqa: BLE001 - a data error must never raise out of propose
             return refuse("events", f"event gate failed ({type(exc).__name__})", plan, sized)
     verdict = check_order(sized["order"], limits, state, now, gate)
@@ -422,7 +423,7 @@ def _prefetched_sources(
     symbol = p.plan.symbol if p.plan is not None else ""
     try:  # the clock first, then the sources, in propose's order
         now = clock()
-        end = _window_end(now, load_checked_limits()) if events is not None else None
+        end = gate_window_end(now, load_checked_limits()) if events is not None else None
     except Exception as exc:  # noqa: BLE001 - propose refuses the clock or limits itself
         failed = _raiser(exc)
         return (FeedQuotes(failed, quote_feed(quotes)) if quotes is not None else None,

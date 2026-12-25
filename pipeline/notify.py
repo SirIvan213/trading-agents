@@ -704,7 +704,8 @@ def summary_message(entries: list[dict], orders: Mapping[str, OrderState], today
                     counts: Mapping[str, Any], reason: str,
                     dd: Drawdown | str | None = None) -> Message:
     """The day's summary: decisions and tokens (the budget's counts), BUY / PASS / skip
-    counts (today's journal entries), the decisions that failed on the Claude API with their
+    counts (today's journal entries; the event gate's skips, #230, on their own too), the
+    decisions that failed on the Claude API with their
     failure class (run_day_api_failure entries: not counted as PASSes), trades, realized P&L
     (each closed trade's as recorded, and their display-only total), open blocks and the
     account's drawdown since auto_paper began (#334: display only; unknown is high
@@ -723,6 +724,10 @@ def summary_message(entries: list[dict], orders: Mapping[str, OrderState], today
     pre_ai = sum(1 for e in entries if e.get("status") == "pass" and on_day(e)
                  and e.get("pre_ai") is True)
     skips = sum(1 for e in entries if e.get("status") == "skipped" and on_day(e))
+    # #230: of those, the event gate's (and how many because the calendar held every symbol)
+    gated = [e for e in entries if e.get("status") == "skipped" and on_day(e)
+             and e.get("skip") == "event_gate"]
+    held = sum(1 for e in gated if e.get("gate_scope") == "calendar")
     sent = [o for o in orders.values() if o.sent and o.approved_at.astimezone(NY).date() == today]
     closed = [o for o in orders.values() if o.status == CLOSED and o.last_at is not None
               and o.last_at.astimezone(NY).date() == today]
@@ -742,7 +747,10 @@ def summary_message(entries: list[dict], orders: Mapping[str, OrderState], today
         f"Day {today.isoformat()} ended: {reason}.",
         f"Decisions {counts.get('decisions', 'n/a')}: BUY {len(buys)}, PASS {passes}, "
         f"failed {len(failed)}, skipped {skips}."
-        + (f" No plan before the AI (not decisions) {pre_ai}." if pre_ai else ""),
+        + (f" No plan before the AI (not decisions) {pre_ai}." if pre_ai else "")
+        + (f" Skipped by the event gate {len(gated)}"
+           + (f" ({held} because the earnings calendar could not prove any symbol clear)"
+              if held else "") + "." if gated else ""),
         *([f"Failed on the Claude API (not a PASS) {len(failed)}: " + "; ".join(
             f"{e.get('symbol') or '?'} {e.get('failure_class') or '?'}" for e in failed[:10])
            + ("; ..." if len(failed) > 10 else "") + "."] if failed else []),

@@ -21,7 +21,7 @@ from pipeline.budget import CapReached, DailyBudget, config_from_dict
 from pipeline.decide import SymbolSkipped
 from pipeline.filelock import exclusive_file_lock
 from pipeline.terminal import WatchedTerminal
-from tests.fakes import asset_reply
+from tests.fakes import asset_reply, av_csv
 from tests.order_helpers import sent_order, submissions_202
 from tests.test_orchestrator import clean_env, loopback_only  # noqa: F401  (autouse fixtures)
 from tools.config import CONFIG_DIR, load_limits
@@ -53,12 +53,20 @@ class Clock:
 
 class Data:
     """Market data that is always fresh at the clock's time: every symbol gaps up 8.7% on
-    2M shares, is listed on Nasdaq and filed an 8-K item 2.02 30 days ago."""
+    2M shares, is listed on Nasdaq and filed an 8-K item 2.02 30 days ago. Its Alpha Vantage
+    calendar (read after each scan, #230) lists only other companies and clears."""
 
     def __init__(self, clock: Clock, *, no_reporting: tuple[str, ...] = ()) -> None:
         self.clock = clock
         self.snapshot_times: list[datetime] = []
         self.no_reporting = no_reporting
+        self.av_reads: list[datetime] = []
+
+    def av_earnings_calendar(self, start, end):
+        self.av_reads.append(self.clock())
+        fetched = datetime.combine(start, datetime.min.time(), tzinfo=NY) + timedelta(hours=8)
+        return {"fetched_at": fetched.isoformat(), "from": start.isoformat(),
+                "to": end.isoformat(), "reply": av_csv(start=start, end=end)}
 
     def snapshots(self, symbols):
         now = self.clock()

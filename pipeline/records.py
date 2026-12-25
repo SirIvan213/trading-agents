@@ -28,8 +28,10 @@ stopped it in before_analysts, so it was never counted and no billed call was ma
 `plan_gate` (#297) is the pre-AI plan gate's verdict and its plan_exit attempts (without plan
 ids: its plans are thrown away). A PASS it decided has `trader.forced_pass` "no_plans", no
 analysts and no debate. `plan_attempts` (#386) are the technical analyst's own plan_exit calls,
-refused ones included, as the executor wrote them. Both are tool-written context, added
-without a schema bump (readers that ignore unknown keys are unaffected).
+refused ones included, as the executor wrote them. `event_gate` (#230) is the event gate's
+pre-check before the analysts (status, scope, reason, findings), None when it did not run. All
+three are tool-written context, added without a schema bump (readers that ignore unknown keys
+are unaffected).
 """
 from __future__ import annotations
 
@@ -45,7 +47,8 @@ from tools.atomic_write import atomic_write_text
 
 log = logging.getLogger(__name__)
 SCHEMA = 1  # bump when a field is removed, renamed or retyped (UI-4 checks it); an added field
-# (plan_attempts, plan_gate: #386, #297) keeps it, since the readers ignore unknown keys
+# (plan_attempts, plan_gate, event_gate: #386, #297, #230) keeps it, since the readers
+# ignore unknown keys
 RUN_ID = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 # an agent run without its free-text `reason` (it can hold an error message): reason_code stays
 RUN_EXCLUDE: dict[str, Any] = {"reason": True, "retries": {"__all__": {"reason"}}}
@@ -98,6 +101,17 @@ def _outcome(result: Any, trader: Any, error: BaseException | None, skipped: boo
     return out
 
 
+def _event_gate(pre: dict | None) -> dict | None:
+    """The pre-check's result (pipeline.events.event_precheck) as stored: its fixed keys,
+    each finding's four keys."""
+    if not isinstance(pre, dict):
+        return None
+    findings = [{k: f.get(k) for k in ("check", "source", "status", "reason")}
+                for f in pre.get("findings") or [] if isinstance(f, dict)]
+    return {**{k: pre.get(k) for k in ("status", "scope", "reason", "checked_at",
+                                       "window_end")}, "findings": findings}
+
+
 def _proposal(result: Any) -> dict | None:
     p = getattr(result, "proposal", None) if result is not None else None
     if p is None:
@@ -119,7 +133,7 @@ def build_record(*, run_id: str, symbol: str, checked_at: datetime,
                  coverage: dict | None, packet: Any = None, debate: Any = None,
                  trader: Any = None, result: Any = None,
                  error: BaseException | None = None, started: bool = True,
-                 plan_gate: Any = None) -> dict:
+                 plan_gate: Any = None, event_gate: dict | None = None) -> dict:
     """The record as written: JSON types only (pydantic's mode="json")."""
     skipped = error is not None and type(error).__name__ == "SymbolSkipped"
     analysts: dict[str, Any] = {}
@@ -157,6 +171,8 @@ def build_record(*, run_id: str, symbol: str, checked_at: datetime,
                           if packet is not None else []),
         # #297: the pre-AI plan gate (None when it did not run: a skip, an early stop)
         "plan_gate": plan_gate.to_record() if plan_gate is not None else None,
+        # #230: the event gate's pre-check (None when it did not run: an SEC skip, an error)
+        "event_gate": _event_gate(event_gate),
         "debate": debate_out,
         "trader": trader_out,
         "proposal": _proposal(result),

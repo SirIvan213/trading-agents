@@ -8,11 +8,19 @@ the debate, the Trader's text or any confidence.
 `now` comes from the clock (the wall clock by default), never from packet.as_of or a plan's
 as_of.
 
-Before any billed call (#297), the plan gate (pipeline/plan_gate.py) asks plan_exit, with no
-model, for every setup the Technical Analyst could request. If every one is refused, the
-decision ends there as a forced PASS "no_plans": no analyst, no debate, no Trader, and not
-counted (before_analysts is not called). The gate's plans are thrown away; when it finds one,
-the analysts run as before and make their own plans, which alone reach the PlanLedger.
+Before any billed call (#230), the event gate runs once as a pre-check
+(pipeline.events.event_precheck), after the free SEC check: anything but CLEAR (EVENT, UNKNOWN,
+or a pre-check that failed) skips the symbol with SymbolSkipped, journaled as `skipped` with
+skip "event_gate", not counted and not retried that day. When today's calendar itself cannot
+prove any symbol clear, every candidate is skipped this way (gate_scope "calendar"). The gates
+at the ticket and at the approval re-check are unchanged.
+
+Then, still before any billed call (#297), the plan gate (pipeline/plan_gate.py) asks
+plan_exit, with no model, for every setup the Technical Analyst could request. If every one
+is refused, the decision ends there as a forced PASS "no_plans": no analyst, no debate, no
+Trader, and not counted (before_analysts is not called). The gate's plans are thrown away;
+when it finds one, the analysts run as before and make their own plans, which alone reach the
+PlanLedger.
 
 Latency budget (#65): a plan older than limits.max_plan_age_s is refused, so the analysts,
 the debate, the Trader and the human together must fit inside it. Therefore:
@@ -48,7 +56,7 @@ from agents.schemas import DebateRecord, DecisionPacket
 from agents.trader import TraderRun, forced_pass, run_trader
 from journal.log import Journal, JournalError, JournalLockTimeout
 from journal.orders import APPROVED
-from pipeline.events import events_from, reporting_check
+from pipeline.events import event_precheck, events_from, reporting_check
 from pipeline.ledger import PlanLedger
 from pipeline.market import NY
 from pipeline.order_flow import (
@@ -58,6 +66,7 @@ from pipeline.order_flow import (
     Outcome,
     Proposal,
     approve,
+    gate_window_end,
     is_yes,
     propose,
     quotes_from,
@@ -67,6 +76,7 @@ from pipeline.order_flow import (
 from pipeline.plan_gate import PlanGate, check_plans
 from pipeline.records import build_record, records_dir, write_record
 from pipeline.send import SendResult, send_approved
+from tools.event_gate import CLEAR, UNKNOWN
 from tools.scan import validate_symbols
 
 ALL_AGENTS = (*AGENTS, "bull", "bear", "trader")
@@ -113,20 +123,30 @@ def _elapsed_s(start: datetime, now: datetime) -> float:
     return round((now - start).total_seconds(), 3)
 
 
-class SymbolSkipped(ValueError):  # noqa: N818 - a skip, not an error
-    """The symbol was skipped before any billed call (#170): it is not proven to report
-    quarterly (no 8-K item 2.02 in the last 100 days), so the event gate could only block it.
-    No decision was spent. `reason` says why."""
+REPORTING_SKIP = "reporting"  # #170: quarterly reporting not proven
+EVENT_GATE_SKIP = "event_gate"  # #230: the event gate did not say CLEAR
 
-    def __init__(self, symbol: str, reason: str) -> None:
+
+class SymbolSkipped(ValueError):  # noqa: N818 - a skip, not an error
+    """The symbol was skipped before any billed call, so no decision was spent. `kind` says
+    which check: REPORTING_SKIP (#170: no 8-K item 2.02 in the last 100 days, so the event
+    gate could only block it) or EVENT_GATE_SKIP (#230: the event gate said EVENT or
+    UNKNOWN, so no order could be sent; `gate` holds the pre-check's result). `reason` says
+    why."""
+
+    def __init__(self, symbol: str, reason: str, *, kind: str = REPORTING_SKIP,
+                 gate: dict | None = None) -> None:
         super().__init__(f"{symbol} skipped before any billed call: {reason}")
         self.symbol = symbol
         self.reason = reason
+        self.kind = kind
+        self.gate = gate
 
 
 JOURNAL_LOCKED = "journal_locked"
 JOURNAL_ERROR = "journal_error"
 RECORD_ATTEMPTS = 2  # the record of a failed approval is written with one retry (#129)
+MAX_SKIP_REASON = 500  # an event-gate skip's journaled reason, cut (its record keeps it whole)
 
 
 def _append_with_retry(journal: Journal, entry: dict) -> JournalError | None:
@@ -156,6 +176,19 @@ def _journal_pass(journal: Journal, clock: Clock | None, run_id: str, symbol: st
         "checked_at": checked_at, **extra,
     })
     return None if failed is None else f"the PASS could not be journaled: {failed}"
+
+
+def _event_precheck(data: Any, symbol: str, now: datetime, limits: Any) -> dict:
+    """pipeline.events.event_precheck at `now`, for the ticket's window
+    (order_flow.gate_window_end: today's flat-by). Never raises: a window that cannot be
+    computed is UNKNOWN (scope "error"), a skip."""
+    try:
+        end = gate_window_end(now, limits)
+    except Exception as exc:  # noqa: BLE001 - a pre-check that errors is a skip, not a pass
+        return {"status": UNKNOWN, "scope": "error", "findings": [], "checked_at": None,
+                "window_end": None,
+                "reason": f"UNKNOWN (gate): pre-check failed ({type(exc).__name__})"}
+    return event_precheck(data, symbol, now, end)
 
 
 def _journal_failed(proposal: Proposal, journal: Journal, exc: JournalError,
@@ -231,6 +264,14 @@ def run_decision(
     journal/records/YYYY-MM-DD/<run_id>.json next to the journal (pipeline/records.py, #211):
     best effort, after the approval flow, and never able to change the outcome.
 
+    Then the event gate as a pre-check (#230, pipeline.events.event_precheck), at the SEC
+    check's clock reading and for the ticket's window: if it does not say CLEAR,
+    SymbolSkipped (kind EVENT_GATE_SKIP, `gate` the pre-check's result) is raised before any
+    billed call, and the skip is journaled (best effort) with skip "event_gate", gate_status
+    and gate_scope. It reads the same per-day calendar caches as the ticket and never reads
+    FMP, so it adds no FMP request. The gates at the ticket and at the approval re-check
+    still run as before.
+
     Then the plan gate (#297, pipeline/plan_gate.py): plan_exit is asked, with no model, for
     every setup the Technical Analyst could request. If it refuses them all, the result is a
     forced PASS "no_plans" (`result.pre_ai`, packet and debate None): journaled as a PASS with
@@ -270,7 +311,8 @@ def run_decision(
     # P5-UI-1 (#211): a display-only record of this decision, written however it ends (a
     # finally), best effort: it never changes the outcome, the journal, timing or approval.
     rec: dict[str, Any] = {"coverage": None, "packet": None, "debate": None, "trader": None,
-                           "result": None, "error": None, "started": False, "plan_gate": None}
+                           "result": None, "error": None, "started": False, "plan_gate": None,
+                           "event_gate": None}
     try:
         coverage = reporting_check(data, sym, checked)
         rec["coverage"] = coverage
@@ -282,6 +324,23 @@ def run_decision(
                 "checked_at": checked.astimezone(NY).isoformat(),
             })
             raise SymbolSkipped(sym, reason)
+
+        # #230: the event gate, free, before the plan gate and the first billed call, at the
+        # SEC check's clock reading (no new one: the plan-age clock has not started) and for
+        # the ticket's window. Anything but CLEAR is a skip: no decision, nothing counted. The
+        # gates at the ticket and at the approval re-check are unchanged and read every source
+        # again, so a CLEAR here proves nothing later.
+        pre = _event_precheck(data, sym, checked, limits)
+        rec["event_gate"] = pre
+        if pre["status"] != CLEAR:
+            reason = f"event gate {pre['status']}: {pre['reason']}"
+            _append_with_retry(journal, {  # best effort, like the #170 skip
+                "status": "skipped", "symbol": sym, "run_id": ledger.run_id,
+                "reason": reason[:MAX_SKIP_REASON], "checked_at": pre["checked_at"]
+                or checked.astimezone(NY).isoformat(), "skip": EVENT_GATE_SKIP,
+                "gate_status": pre["status"], "gate_scope": pre["scope"],
+            })
+            raise SymbolSkipped(sym, reason, kind=EVENT_GATE_SKIP, gate=pre)
 
         # #297: the plan gate, free, before the first billed call. When plan_exit refuses every
         # setup the Technical Analyst could ask for, the PASS is the tools' verdict: forced PASS
@@ -390,6 +449,7 @@ def _write_record(journal: Journal, symbol: str, run_id: str, started: datetime,
             run_id=run_id, symbol=symbol, checked_at=started.astimezone(NY),
             coverage=rec["coverage"], packet=rec["packet"], debate=rec["debate"],
             trader=rec["trader"], result=rec["result"], error=rec["error"],
-            started=rec["started"], plan_gate=rec["plan_gate"]))
+            started=rec["started"], plan_gate=rec["plan_gate"],
+            event_gate=rec["event_gate"]))
     except Exception:  # noqa: BLE001 - a record never changes the decision
         pass

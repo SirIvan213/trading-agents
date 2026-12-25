@@ -14,6 +14,7 @@
   "exit_plans": [],
   "plan_attempts": [],
   "plan_gate": null,
+  "event_gate": null,
   "debate": null,
   "trader": null,
   "proposal": null,

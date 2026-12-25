@@ -302,6 +302,23 @@ def clear_gate(symbol: str, now: datetime) -> dict:
     return gate
 
 
+def precheck_clear(monkeypatch) -> list[tuple]:
+    """Stub run_decision's event-gate pre-check (#230) to CLEAR, so a test reaches the analysts
+    and the ticket's own gate, which reads every source again (a CLEAR pre-check proves
+    nothing later). Returns the (symbol, now, window_end) of each pre-check asked."""
+    import pipeline.decide as decide
+    calls: list[tuple] = []
+
+    def clear(data, symbol: str, now: datetime, window_end: datetime) -> dict:
+        calls.append((symbol, now, window_end))
+        return {"status": "CLEAR", "scope": "symbol", "reason": "stubbed CLEAR (test)",
+                "findings": [], "checked_at": now.astimezone(NY).isoformat(),
+                "window_end": window_end.astimezone(NY).isoformat()}
+
+    monkeypatch.setattr(decide, "event_precheck", clear)
+    return calls
+
+
 def events_clear():
     """An EventSource that reports CLEAR for whatever (symbol, now, window_end) it is asked."""
     calls: list[tuple] = []

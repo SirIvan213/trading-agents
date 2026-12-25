@@ -121,7 +121,8 @@ def test_the_cap_is_above_every_bound_run_day_writes():
     assert wd.PROGRESS_MAX_S >= longest_plan_age + rd.DECISION_MARGIN_S
     largest_scan = rd.SCAN_BASE_S + rd.SCAN_PER_SYMBOL_S * MAX_UNIVERSE
     for bound in (rd.START_WITHIN_S, largest_scan, rd.WATCH_WITHIN_S,
-                  rd.HEARTBEAT_S + rd.PROGRESS_MARGIN_S, rd.PROGRESS_MARGIN_S):
+                  rd.HEARTBEAT_S + rd.PROGRESS_MARGIN_S, rd.PROGRESS_MARGIN_S,
+                  rd.CALENDAR_WITHIN_S):
         assert 0 < bound <= wd.PROGRESS_MAX_S
     # a wait stamps at every heartbeat: its bound leaves room for a late one
     assert rd.HEARTBEAT_S + rd.PROGRESS_MARGIN_S >= 2 * rd.HEARTBEAT_S
