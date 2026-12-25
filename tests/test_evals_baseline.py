@@ -469,5 +469,5 @@ def test_the_report_adds_b0_with_flat_by_exits_at_the_open(cache, fixed_plan):
         1, at_open[1], at_open[2])
     assert fo["vs_agent_at_median"] is None  # no agent fill, no median line
     text = b0.render(rep)
-    assert "Sensitivity (#363, not used by any decision): B0's 1 flat-by exits" in text
+    assert "Sensitivity (#363, not used by any decision): B0's 1 exits on the flat-by bar" in text
     assert f"at the allowance: net P&L {at_open[1]}, mean R {at_open[2]}" in text

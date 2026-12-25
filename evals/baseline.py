@@ -523,7 +523,7 @@ def report(entries: list[dict], closed: list[dict], cache: BarCache, limits: Lim
                 "allowance": _totals(worst_open.trades),
                 "median_fill": _totals(typical_open.trades),
                 "flatten_exits": sum(1 for t in worst.trades
-                                     if t["exit_reason"] == "flatten"),
+                                     if t["exited_at"] == flat_by_time(t["day"], limits)),
                 "vs_agent_at_allowance": compare(closed, worst_open, agent, **kw),
                 "vs_agent_at_median": (compare(closed, typical_open, agent, **kw)
                                        if median is not None else None)},
@@ -539,8 +539,8 @@ def sensitivity(fo: Mapping[str, Any]) -> list[str]:
         return "-" if v is None else c(v["mean_r_difference"])
 
     a, m = fo["allowance"], fo["median_fill"]
-    return [f"Sensitivity (#363, not used by any decision): B0's {fo['flatten_exits']} flat-by "
-            "exits at the flat-by bar's open instead of its close:",
+    return [f"Sensitivity (#363, not used by any decision): B0's {fo['flatten_exits']} exits "
+            "on the flat-by bar at its open instead of its close:",
             f"  at the allowance: net P&L {a['net_pnl']}, mean R {c(a['mean_r'])}; agent - B0 "
             f"{gap(fo['vs_agent_at_allowance'])}",
             f"  at the agent's median fill: net P&L {m['net_pnl']}, mean R "

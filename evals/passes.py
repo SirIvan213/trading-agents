@@ -59,7 +59,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from evals.barcache import CLOSE, DEFAULT_CACHE, NY, OPEN, BarCache, MissingBars
+from evals.barcache import CLOSE, DEFAULT_CACHE, NY, OPEN, BarCache, MissingBars, flat_by_time
 from evals.baseline import choose, money, simulate
 from evals.baseline import run as b0_run
 from evals.costs import FeeSchedule, load_fees
@@ -347,8 +347,8 @@ def sensitivity(rows: Sequence[dict], entries: list[dict], cache: BarCache, limi
                        for g, s in groups.items()},
             "buy_vs_pass": _buy_vs_pass(rows, **kw)["difference"],
             "as_traded": traded["mean_difference"], "same_ledger": ledger["mean_difference"],
-            "flatten_exits": sum(1 for r in rows
-                                 if r["replay"].get("exit_reason") == "flatten")}
+            "flatten_exits": sum(1 for r in rows if r["replay"].get("exited_at")
+                                 == flat_by_time(r["day"], limits))}
 
 
 def report(entries: list[dict], records: Mapping[str, dict], cache: BarCache,
@@ -428,9 +428,9 @@ def render(rep: Mapping[str, Any]) -> str:
               f"({_ci(s['intervals'])}). Of their BUYs, {s['buys_matching_rule']} chose the "
               f"rule's own plan; {s['not_known']} decisions left out (a side unknown).", ""]
     fo = rep["flat_by_open"]
-    lines += ["Sensitivity (#363, not used by any decision): every flat-by exit (the "
-              f"decisions' replays had {fo['flatten_exits']}; B0's and the rule's too) at the "
-              "flat-by bar's open instead of its close: "
+    lines += ["Sensitivity (#363, not used by any decision): every exit on the flat-by bar "
+              f"(the decisions' replays had {fo['flatten_exits']}; B0's and the rule's too) at "
+              "its open instead of its close: "
               + ", ".join(f"{g} mean R {_c(s['mean_r'])}" for g, s in fo["groups"].items())
               + f"; BUY - PASS {_c(fo['buy_vs_pass'])}; agents - B0 as traded "
               f"{_c(fo['as_traded'])}, same ledger {_c(fo['same_ledger'])}.", "",

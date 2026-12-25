@@ -529,3 +529,15 @@ def test_the_report_shows_the_open_as_a_sensitivity_line(tmp_path, cache, capsys
     assert data["flat_by_open"] == {"h1_intraday_total": "20.00", "h2_total": "19.96"}
     assert data["trades"][0]["h2_pnl"] == "9.96" and data["trades"][0]["h2_pnl_at_open"] == \
         "19.96"
+
+
+def test_without_a_flat_by_bar_the_open_basis_uses_the_last_close(cache):
+    cache.save(MINUTE, "SPY", TUE, minutes(TUE, "09:45", [flat(500)])
+               + minutes(TUE, "15:54", [(505, 511, 504, 510)]))
+    got = bm.h1_intraday(cache, [TUE], D("5000"), limits(), bm.Missing(), barcache.OPEN)
+    assert got == {TUE: D("100.00")}  # 500 to 510: the 15:54 bar's close, not its open
+    cache.save(MINUTE, "NVDA", TUE, minutes(TUE, "15:54", [(101, 101.6, 100.9, 101.5)]))
+    fees = load_fees(EXAMPLE)[0]
+    row = h2_row(TUE, ny(TUE, "10:00", 10))
+    assert bm.h2_same_symbol(row, cache, limits(), fees, bm.Missing(), barcache.OPEN) == \
+        bm.h2_same_symbol(row, cache, limits(), fees, bm.Missing())

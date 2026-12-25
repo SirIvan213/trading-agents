@@ -160,3 +160,32 @@ def test_a_bad_symbol_is_refused(tmp_path, cache, capsys):
     assert ec.main(["--journal", str(path), "--config", str(EXAMPLE), "--cache",
                     str(cache.root), "--symbol", "../x"]) == 2
     assert "not a symbol the cache can hold" in capsys.readouterr().err
+
+
+def test_a_late_or_overnight_flatten_fill_is_labelled(tmp_path, cache):
+    cache.save(MINUTE, "NVDA", TUE, [flat("10:00", 100), flat("15:55", 101)])
+    late = flattened()
+    for x in late[-1]["exits"]:
+        x["at"] = "2026-12-29T20:58:30Z"  # 15:58:30, more than 2 minutes after the flat-by
+    rep = run(tmp_path / "late", cache, late)
+    assert rep["flat_by_fills"][0]["label"] == "filled more than 2 minutes after the flat-by"
+    assert "(FILLED MORE THAN 2 MINUTES AFTER THE FLAT-BY)" in ec.render(rep)
+    on_time = run(tmp_path / "on_time", cache, flattened())
+    assert on_time["flat_by_fills"][0]["label"] is None
+    held = flattened()
+    held[3]["broker_filled_at"] = "2026-12-28T15:00:10Z"  # filled the day before
+    rep = run(tmp_path / "held", cache, held)
+    assert rep["flat_by_fills"][0]["label"] == "held overnight"
+
+
+def test_no_bar_after_the_session_and_a_missing_daily_bar(tmp_path, cache):
+    cache.save(DAILY, "SPY", TUE, [raw(datetime.combine(TUE, datetime.min.time(), tzinfo=NY),
+                                       "500.10", "500.10", "500.10", "500.10")])
+    cache.save(MINUTE, "SPY", TUE, [flat("15:59", "500.05")])
+    wed = TUE + timedelta(days=1)
+    cache.save(MINUTE, "SPY", wed, [flat("15:59", "500.05", wed)])
+    rep = run(tmp_path, cache, [scan(ny("10:00")), scan(ny("10:00", wed))])
+    [row] = rep["daily_closes"]
+    assert (row["after_at"], row["vs_after"], row["nearer_after"]) == (None, None, False)
+    assert "no bar after the session in the cache" in ec.render(rep)
+    assert rep["missing"] == [(DAILY, "SPY", wed)]

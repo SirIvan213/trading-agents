@@ -9,8 +9,10 @@ Reads a journal copy and the bar cache only (python -m evals.bars fetches); no r
    bar's close (pre-registered, #334 section 2, kept by Ivan's decision on #363), with its
    open as a sensitivity line. For every closed trade the flatten job closed, the real exit
    (the closed entry's exits by "flatten", their average) against both, per share, on the
-   trade's shares, and in R (per share / the plan's risk per share). Positive: the real
-   fill was above the bar price, so that price understated the exit.
+   shares the flatten job sold, and in R (per share / the plan's risk per share). Positive:
+   the real fill was above the bar price, so that price understated the exit. A position
+   held overnight, or a flatten fill more than LATE after the flat-by (a backstop or a
+   recovery), is labelled: its bar is not the price it traded near.
 2. Alpaca's daily close. H1 close-to-close (decision 2, the benchmark that binds) uses the
    1Day bar's close. On every counted day (evals.benchmarks.active_days), the daily close
    against the close of the last regular-session minute bar (15:59, 12:59 on an early
@@ -18,7 +20,9 @@ Reads a journal copy and the bar cache only (python -m evals.bars fetches); no r
    the open through the close's minute, so later extended-hours bars are not held). The
    official close is the closing auction's print, so it can differ from the 15:59 bar's
    close by cents; a daily close nearer the after-the-session bar's close than the 15:59
-   close is flagged.
+   close is flagged. The flag means "look", not proof: the 16:00 bar often opens with the
+   auction print itself, and a close set by a later after-hours trade (near 20:00) is not in
+   the cache to compare. The largest |daily - 15:59 close| is the signal to read.
 Money in Decimal; nothing here decides anything: it is printed for Ivan to read.
 """
 from __future__ import annotations
@@ -26,7 +30,7 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_EVEN, Decimal
 from pathlib import Path
 from typing import Any
@@ -43,7 +47,7 @@ from evals.barcache import (
     flat_by_time,
     session,
 )
-from evals.benchmarks import BENCHMARK, active_days
+from evals.benchmarks import BENCHMARK, active_days, overnight
 from evals.costs import load_fees
 from evals.source import EvalsError, aware, load, to_json, write_text
 from evals.trades import build, exit_fills
@@ -51,6 +55,7 @@ from tools.config import Limits, load_limits
 
 PLACES = Decimal("0.0001")
 CENTS = Decimal("0.01")
+LATE = timedelta(minutes=2)  # a flatten fill later than this after the flat-by is labelled
 
 
 def _q(value: Decimal, places: Decimal = PLACES) -> Decimal:
@@ -95,9 +100,13 @@ def flat_by_fills(closed: Sequence[Mapping[str, Any]], entries: Iterable[dict],
         if cid not in exits or not isinstance(day, date):
             continue
         shares, real, at = exits[cid]
+        late = at is not None and at - flat_by_time(day, limits) > LATE
         row: dict[str, Any] = {"day": day, "symbol": r.get("symbol"), "shares": shares,
                                "real": _q(real), "real_at": at,
-                               "risk_per_share": r.get("risk_per_share")}
+                               "risk_per_share": r.get("risk_per_share"),
+                               "label": ("held overnight" if overnight(r) else
+                                         f"filled more than {LATE.seconds // 60} minutes "
+                                         "after the flat-by" if late else None)}
         try:
             bars = cache.minute(str(r.get("symbol")), day)
         except MissingBars as exc:
@@ -168,7 +177,7 @@ def render(rep: Mapping[str, Any]) -> str:
              "price understated the exit):"]
     for r in rep["flat_by_fills"]:
         head = (f"  {r['day']} {r['symbol']} {r['shares']} shares, real {r['real']} at "
-                f"{t(r['real_at'])}")
+                f"{t(r['real_at'])}" + (f" ({r['label'].upper()})" if r["label"] else ""))
         if r["outcome"] != "checked":
             lines.append(f"{head}: {r['outcome']}")
             continue
@@ -186,11 +195,12 @@ def render(rep: Mapping[str, Any]) -> str:
         if r["outcome"] != "checked":
             lines.append(f"  {r['day']} daily {r['daily']}: {r['outcome']}")
             continue
-        flag = "  NEARER THE BAR AFTER THE SESSION" if r["nearer_after"] else ""
+        flag = "  NEARER THE BAR AFTER THE SESSION (look)" if r["nearer_after"] else ""
+        after = (f"after the session {t(r['after_at'])[:5]} {r['after_close']} (diff "
+                 f"{r['vs_after']})" if r["after_at"] is not None
+                 else "no bar after the session in the cache")
         lines.append(f"  {r['day']} daily {r['daily']}: {t(r['regular_at'])[:5]} close "
-                     f"{r['regular_close']} (diff {r['vs_regular']}), after the session "
-                     f"{t(r['after_at'])[:5]} {c(r['after_close'])} (diff "
-                     f"{c(r['vs_after'])}){flag}")
+                     f"{r['regular_close']} (diff {r['vs_regular']}), {after}{flag}")
     if not rep["daily_closes"]:
         lines.append("  (no counted day with both bar files)")
     lines.append(f"  largest |daily - regular-session close|: {c(rep['max_abs_vs_regular'])}; "
