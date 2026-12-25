@@ -1087,8 +1087,8 @@ def started_today(journal: Journal, today: date) -> bool:
 
 def skipped_today(journal: Journal, today: date) -> set[str]:
     """Symbols run_decision settled today before any analyst, from the journal, so a
-    restarted run_day does not check them again: skipped (#170), or a PASS the plan gate
-    decided (#297: forced_pass "no_plans" with pre_ai true)."""
+    restarted run_day does not check them again: skipped (#170 SEC reporting, #230 event gate),
+    or a PASS the plan gate decided (#297: forced_pass "no_plans" with pre_ai true)."""
     out = set()
     for e in journal.entries():
         at = e.get("checked_at")
@@ -1378,8 +1378,8 @@ def _the_day(day: Day, limits: Any, now: datetime, today: date, budget: DailyBud
         day.wait_until(scan_at, "waiting for the scan")
     if day.clock() < end_at:
         day.beat("scan", within_s=scan_within_s(day))
-        scan_universe(day, limits)  # #131: 09:40, trades and quotes fresh
-        check_calendar(day, limits)  # #230: every trading day, even with no candidate
+        scan_universe(day, limits)  # #131: at scan_time, trades and quotes fresh
+        check_calendar(day, limits)  # #230: at scan_time, even with no candidate
     cycle = at(entry_start)
     step = timedelta(minutes=day.config.cycle_minutes)
     while cycle < end_at:

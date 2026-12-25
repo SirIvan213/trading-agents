@@ -81,7 +81,10 @@ checks it against hard risk limits, and gets approval before anything reaches a
        failure); retries inside it count toward that same decision. A symbol the
        plan gate passes on before the analysts (#297: `plan_exit` refused every
        setup, so no model is called) is not a decision: it is journaled as a PASS
-       with `pre_ai: true` and is not checked again that day;
+       with `pre_ai: true` and is not checked again that day. Nor is a symbol
+       skipped before the analysts by the SEC reporting check (#170) or by the
+       event gate (#230: EVENT or UNKNOWN, so no order could be sent): it is
+       journaled as `skipped` and is not checked again that day;
      - at most 600,000 tokens per New York day, counting all tokens across all
        agents: input, output, cache reads and cache writes. Retries count too.
        Ivan set this value (#157); changing it counts as raising a cap;
@@ -94,10 +97,13 @@ checks it against hard risk limits, and gets approval before anything reaches a
        failed calls.
 
    When the decision or token cap is reached, the run stops making decisions for the
-   day. Once Alpha Vantage returns a valid calendar, it reuses that for the day. When
-   the day's 5 Alpha Vantage calls are used, it calls Alpha Vantage no more. If none
-   of them returned a valid calendar, the event gate can never say CLEAR, so
-   `risk_check` blocks every new entry for the rest of the day.
+   day. Once Alpha Vantage returns a valid calendar, it reuses that for the day.
+   run_day asks for it after its first scan of each trading day, even with no
+   candidate (#230), within the same 5 calls. When the day's 5 Alpha Vantage calls
+   are used, it calls Alpha Vantage no more. If none of them returned a valid
+   calendar, the event gate can never say CLEAR, so every candidate is skipped
+   before the analysts (not a decision) and `risk_check` blocks every new entry for
+   the rest of the day.
    Nothing carries over between days, and the run never raises a cap.
 
    Nothing else is covered by this approval: smoke scripts, ad hoc or manual runs

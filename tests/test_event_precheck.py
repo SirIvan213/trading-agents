@@ -145,11 +145,12 @@ def dec_24_rows(*, with_event: bool = False) -> tuple:
 
 
 def gate_day(tmp_path, monkeypatch, day: date, rows_by_day, *, universe, gap=True,
-             journal: Journal | None = None):
-    """A run_day Day for `day` with the REAL run_decision, a real budget and a real AV cache."""
+             journal: Journal | None = None, **config_over):
+    """A run_day Day for `day` with the REAL run_decision, a real budget and a real AV cache.
+    `config_over` overrides config/run_day.example.json keys (scan_time, ...)."""
     clock = Clock(at(day))
     monkeypatch.setattr(rd, "HEARTBEAT_S", 900.0)
-    config = config_from_dict({**EXAMPLE, "universe": universe})
+    config = config_from_dict({**EXAMPLE, "universe": universe, **config_over})
     budget = DailyBudget(config.caps, day, tmp_path / "state")
     server = AvServer(clock, rows_by_day)
     cache = AvCalendarCache(tmp_path / "cache", fetch=metered_fetch(budget, "av", server),
@@ -551,6 +552,34 @@ def test_the_calendar_is_read_at_the_scan_even_with_no_candidate(tmp_path, monke
     assert alerts(day.journal) == [] and of(day.journal, "skipped") == []
     snap = day.budget.snapshot()
     assert (snap["decisions"], snap["av_calls"], snap["fmp_requests"]) == (0, 1, 0)
+
+
+@pytest.mark.parametrize("scan_time", ["09:42", "09:50"])  # 09:50: the server's
+def test_the_calendar_read_follows_the_configured_scan_time(tmp_path, monkeypatch, scan_time):
+    """Not a fixed 09:40: the read comes right after the scan at config scan_time, before the
+    first cycle's scan and before any candidate is decided. 09:42 is before the entry window
+    (09:45), so only the read at the scan can explain a request at 09:42."""
+    seed_chain(tmp_path / "cache")
+    day, server, data, out = gate_day(tmp_path, monkeypatch, DEC_24, {DEC_24: dec_24_rows()},
+                                      universe=["SA"], scan_time=scan_time)
+    monkeypatch.setattr(decide, "check_plans", lambda sym, now, data, limits: PlanGate(
+        NO_PLANS, "plan_exit refused every setup", now.isoformat()))
+    real = server.__call__
+    asked_at: list[datetime] = []
+
+    def timed():
+        asked_at.append(day.clock())
+        return real()
+
+    day.data.cache.fetch = metered_fetch(day.budget, "av", timed)
+    assert rd.run_day(day, limits=LIMITS) == rd.OK
+    hh, mm = map(int, scan_time.split(":"))
+    assert asked_at == [at(DEC_24, hh, mm)]
+    (cal,) = of(day.journal, "run_day_calendar")
+    assert cal["at"] == at(DEC_24, hh, mm).isoformat() and cal["clear"] is True
+    order = [e["status"] for e in day.journal.entries()
+             if e["status"] in ("run_day_scan", "run_day_calendar", "pass", "skipped")]
+    assert order[:4] == ["run_day_scan", "run_day_calendar", "run_day_scan", "pass"]
 
 
 def test_a_failed_morning_read_is_retried_after_a_scan_within_the_cap(tmp_path, monkeypatch):

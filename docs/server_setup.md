@@ -244,7 +244,7 @@ cd ~/trading-agents
 .venv/bin/python -m journal.resolve              # no open blocks
 .venv/bin/python -m pipeline.run_day             # dry run: the day's plan, exit 3, calls nothing
 .venv/bin/python -m pipeline.check_sip           # during market hours: "real time: yes"
-.venv/bin/python -m pipeline.check_av_calendar   # after run_day's 09:40 scan of the day:
+.venv/bin/python -m pipeline.check_av_calendar   # after run_day's first scan of the day:
                                                  # "CLEARS the calendar checks" (no request)
 ```
 
@@ -259,10 +259,13 @@ own earnings rows, its SEC coverage and halts. The shape checks need an earlier 
 from the last 7 days that passed. Copy the server's `journal/cache/av-earnings-*.json` along
 when moving runners, or the first days are held to the old rules.
 
-run_day reads the day's Alpha Vantage calendar right after the 09:40 scan (#230), even with no
-candidate, so a reply is saved on every trading day and the 7-day reference never runs out on
-a quiet stretch. That read counts toward the Alpha Vantage cap of 5 like any other; once a
-valid reply is saved, the rest of the day reuses it. If the calendar cannot prove any symbol
+run_day reads the day's Alpha Vantage calendar right after its first scan (#230), at
+`scan_time` in `config/run_day.json` (09:50 on the server), even with no candidate, so a reply
+is saved on every trading day it scans and the 7-day reference does not run out on a quiet
+stretch. A held day, or a start after the entry window, makes no scan and saves no reply
+(#404): more than 7 days of those in a row and the first day after is held to the old rules.
+That read counts toward the Alpha Vantage cap of 5 like any other; once a valid reply is saved,
+the rest of the day reuses it. If the calendar cannot prove any symbol
 clear, run_day alerts once ("the earnings calendar cannot prove any symbol clear: ..."), and
 every candidate that day is skipped by the event gate before any billed call: journaled as
 `skipped`, not a decision. Run `pipeline.check_av_calendar` to see which check failed.
@@ -530,7 +533,8 @@ passed on at least one of the two days:
    (`pipeline.check_anthropic`, exit 0), and the day has no `run_day_api_failure` entry in the
    journal and no "failed" decision in the phone's summary. (Dec 14 and 15 failed exactly here:
    an invalid key, every decision a forced PASS, and no alert.)
-3. **Scans:** the scan at 09:40 and the cycles ran (`run_day_scan` entries in the journal).
+3. **Scans:** the scan at `scan_time` (09:50 on the server) and the cycles ran (`run_day_scan`
+   entries in the journal), with a `run_day_calendar` entry right after the first scan (#230).
 4. **A ticket or a clean empty day:** at least one ticket auto-approved
    (`approved_by: "auto_paper"`) and followed through to its fills, **or** a clean day with
    no candidate and no ALERT.
