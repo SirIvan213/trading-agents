@@ -390,3 +390,30 @@ def test_bars_decisions_asks_for_every_decided_day(tmp_path, cache, capsys):
     out = capsys.readouterr().out
     assert "missing: 1Min AAA 2026-12-29" in out and "missing: 1Min BBB 2026-12-29" in out
     assert "SKIP" not in out
+
+
+# ---- the flat-by exit at the bar's open: the sensitivity line (#363) -----------------
+
+def test_the_report_rescores_every_flat_by_exit_at_the_open(cache, fixed_plan):
+    for s in ("AAA", "BBB"):
+        cache.save(MINUTE, s, TUE, [bar("10:01", 100, 100.5, 100, 100.4),
+                                    bar("15:55", 100.3, 100.9, 100.2, 100.8)])
+    records = {"a": {**record("a", "BUY", plans=[plan()], pid="plan-1"), "symbol": "AAA"},
+               "b": {**record("b", plans=[plan()]), "symbol": "BBB"}}
+    entries = [scan(ny("10:00", 3), "AAA", "BBB"),
+               entry("no_order", "a", "AAA", stage="risk", reason="risk"),
+               entry("pass", "b", "BBB")]
+    rep = ps.report(entries, records, cache, limits(), fees(), resamples=50)
+    f = fees()
+    close = b0.money(29, D("100.00"), D("99.00"), D("100.10"), D("100.8"), TUE, f)[2]
+    at_open = b0.money(29, D("100.00"), D("99.00"), D("100.10"), D("100.3"), TUE, f)[2]
+    assert rep["groups"]["BUY"]["mean_r"] == close  # the pre-registered close still counts
+    fo = rep["flat_by_open"]
+    assert fo["flatten_exits"] == 2
+    assert fo["groups"]["BUY"] == {"filled": 1, "mean_r": at_open}
+    assert fo["groups"]["PASS"] == {"filled": 1, "mean_r": at_open}
+    assert fo["buy_vs_pass"] == D("0.0000") and fo["as_traded"] is not None
+    assert rep["rows"][0]["replay"]["exit"] == D("100.8")
+    text = ps.render(rep)
+    assert "Sensitivity (#363, not used by any decision)" in text
+    assert f"BUY mean R {at_open}" in text
