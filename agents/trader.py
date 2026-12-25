@@ -124,8 +124,8 @@ def run_trader(
 
     Forced PASS without an API call: a bad trader config ("config_error"), a debate for
     another symbol or as_of ("debate_mismatch"), a failed analyst, i.e. packet.all_ok false
-    ("analyst_failed", #108), a fatal debate or a fatal / missing Bear ("fatal_bear"), or no
-    exit plans ("no_plans"). After the call:
+    ("analyst_failed", #108), no exit plans ("no_plans", checked before the Bear, #387), or a
+    fatal debate or a fatal / missing Bear ("fatal_bear"). After the call:
     invalid output after one retry, including a plan_id not in the packet ("invalid_output"),
     an API error, a cancel or an exception.
     """
@@ -145,10 +145,12 @@ def run_trader(
             code = "debate_mismatch"  # a debate about another packet cannot clear a Bear
         elif not packet.all_ok:
             code = "analyst_failed"  # #108: a failed analyst is a PASS in code, no API call
+        elif not packet.exit_plans:
+            # #387: checked before the Bear. With no plan the PASS is the tools' verdict; the
+            # Bear always calls an empty ledger fatal, which used to hide it as fatal_bear.
+            code = "no_plans"
         elif debate.fatal or bear is None or bear.fatal:
             code = "fatal_bear"
-        elif not packet.exit_plans:
-            code = "no_plans"
         else:
             code = ""
         if code:

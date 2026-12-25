@@ -78,7 +78,10 @@ checks it against hard risk limits, and gets approval before anything reaches a
      is missing or invalid (fail closed):
      - at most 10 decisions per New York day. A decision is one symbol going
        through analysts → debate → Trader, however it ends (early stop, forced PASS,
-       failure); retries inside it count toward that same decision;
+       failure); retries inside it count toward that same decision. A symbol the
+       plan gate passes on before the analysts (#297: `plan_exit` refused every
+       setup, so no model is called) is not a decision: it is journaled as a PASS
+       with `pre_ai: true` and is not checked again that day;
      - at most 600,000 tokens per New York day, counting all tokens across all
        agents: input, output, cache reads and cache writes. Retries count too.
        Ivan set this value (#157); changing it counts as raising a cap;

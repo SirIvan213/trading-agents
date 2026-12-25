@@ -8,6 +8,12 @@ the debate, the Trader's text or any confidence.
 `now` comes from the clock (the wall clock by default), never from packet.as_of or a plan's
 as_of.
 
+Before any billed call (#297), the plan gate (pipeline/plan_gate.py) asks plan_exit, with no
+model, for every setup the Technical Analyst could request. If every one is refused, the
+decision ends there as a forced PASS "no_plans": no analyst, no debate, no Trader, and not
+counted (before_analysts is not called). The gate's plans are thrown away; when it finds one,
+the analysts run as before and make their own plans, which alone reach the PlanLedger.
+
 Latency budget (#65): a plan older than limits.max_plan_age_s is refused, so the analysts,
 the debate, the Trader and the human together must fit inside it. Therefore:
   - the analysts' timeout must be below max_plan_age_s (default: half of it);
@@ -58,6 +64,7 @@ from pipeline.order_flow import (
     render_ticket,
     wall_clock,
 )
+from pipeline.plan_gate import PlanGate, check_plans
 from pipeline.records import build_record, records_dir, write_record
 from pipeline.send import SendResult, send_approved
 from tools.scan import validate_symbols
@@ -69,10 +76,13 @@ MIN_APPROVAL_S = 30
 
 @dataclass
 class DecisionResult:
-    """Everything one decision produced. `outcome` is None when no approval was asked."""
+    """Everything one decision produced. `outcome` is None when no approval was asked.
 
-    packet: DecisionPacket
-    debate: DebateRecord
+    `packet` and `debate` are None only for a PASS the plan gate decided before the analysts
+    (#297: `pre_ai` true, forced_pass "no_plans", no model called)."""
+
+    packet: DecisionPacket | None
+    debate: DebateRecord | None
     trader: TraderRun
     ledger_run_id: str
     proposal: Proposal | None
@@ -82,6 +92,12 @@ class DecisionResult:
     record_error: str | None = None  # a PASS that could not be journaled (#190)
     sends: bool = False  # a broker was given: an approval is sent to the paper account
     sent: SendResult | None = None  # what happened at the broker (None: nothing sent)
+    plan_gate: PlanGate | None = None  # #297: the pre-AI plan gate's verdict
+
+    @property
+    def pre_ai(self) -> bool:
+        """The plan gate passed before any analyst ran: no billed call, not a decision."""
+        return self.packet is None and self.plan_gate is not None and self.plan_gate.no_plans
 
     @property
     def ticket(self) -> str | None:
@@ -123,6 +139,23 @@ def _append_with_retry(journal: Journal, entry: dict) -> JournalError | None:
         except JournalError as exc:
             last = exc
     return last
+
+
+def _journal_pass(journal: Journal, clock: Clock | None, run_id: str, symbol: str,
+                  forced: str | None, *, at: str | None = None, **extra: Any) -> str | None:
+    """Journal a PASS, retried once (#190), checked_at from `clock` (or `at` without one).
+    Never raises: returns the record_error text when it could not be written, else None."""
+    checked_at: str | None = at
+    if clock is not None:
+        try:
+            checked_at = clock().astimezone(NY).isoformat()
+        except Exception:  # noqa: BLE001 - the record must not fail on the clock
+            checked_at = None
+    failed = _append_with_retry(journal, {
+        "status": "pass", "run_id": run_id, "symbol": symbol, "forced_pass": forced,
+        "checked_at": checked_at, **extra,
+    })
+    return None if failed is None else f"the PASS could not be journaled: {failed}"
 
 
 def _journal_failed(proposal: Proposal, journal: Journal, exc: JournalError,
@@ -198,7 +231,13 @@ def run_decision(
     journal/records/YYYY-MM-DD/<run_id>.json next to the journal (pipeline/records.py, #211):
     best effort, after the approval flow, and never able to change the outcome.
 
-    `before_analysts` (run_day, #156) is called after that check and before the first
+    Then the plan gate (#297, pipeline/plan_gate.py): plan_exit is asked, with no model, for
+    every setup the Technical Analyst could request. If it refuses them all, the result is a
+    forced PASS "no_plans" (`result.pre_ai`, packet and debate None): journaled as a PASS with
+    `pre_ai: true`, recorded, and returned without calling `before_analysts` or any model. If
+    the gate finds a plan, or cannot tell, the decision goes on as before.
+
+    `before_analysts` (run_day, #156) is called after those checks and before the first
     billed call: the moment a decision starts and counts toward the day's cap. If it raises
     (a cap is reached), the exception propagates and no billed call is made.
     """
@@ -231,7 +270,7 @@ def run_decision(
     # P5-UI-1 (#211): a display-only record of this decision, written however it ends (a
     # finally), best effort: it never changes the outcome, the journal, timing or approval.
     rec: dict[str, Any] = {"coverage": None, "packet": None, "debate": None, "trader": None,
-                           "result": None, "error": None, "started": False}
+                           "result": None, "error": None, "started": False, "plan_gate": None}
     try:
         coverage = reporting_check(data, sym, checked)
         rec["coverage"] = coverage
@@ -243,6 +282,22 @@ def run_decision(
                 "checked_at": checked.astimezone(NY).isoformat(),
             })
             raise SymbolSkipped(sym, reason)
+
+        # #297: the plan gate, free, before the first billed call. When plan_exit refuses every
+        # setup the Technical Analyst could ask for, the PASS is the tools' verdict: forced PASS
+        # "no_plans", no model called, and not counted as a decision (before_analysts is not
+        # called). Its plans are discarded; the analysts make their own (PlanLedger, #64).
+        gate = check_plans(sym, checked, data, limits)  # the SEC check's reading: no new one
+        rec["plan_gate"] = gate
+        if gate.no_plans:
+            trader = forced_pass(sym, "no_plans", cfgs["trader"])
+            rec["trader"] = trader
+            result = DecisionResult(None, None, trader, ledger.run_id, None, None, timings,
+                                    budget, sends=broker is not None, plan_gate=gate)
+            rec["result"] = result
+            result.record_error = _journal_pass(journal, None, ledger.run_id, sym, "no_plans",
+                                                at=gate.checked_at, pre_ai=True)
+            return result
 
         if before_analysts is not None:
             before_analysts()  # the decision starts here (run_day counts it); raise = no call
@@ -276,21 +331,13 @@ def run_decision(
 
         decision = trader.decision
         result = DecisionResult(packet, debate, trader, ledger.run_id, None, None, timings, budget,
-                                sends=broker is not None)
+                                sends=broker is not None, plan_gate=gate)
         rec["result"] = result  # the same object: later fields are read at write time
         if decision.action != "BUY" or not decision.plan_id:
             # #190: a PASS record that cannot be written (lock timeout, cut-off journal) is
             # retried once and reported in the result; it never raises out of the decision.
-            try:
-                checked_at: str | None = clock().astimezone(NY).isoformat()
-            except Exception:  # noqa: BLE001 - the record must not fail on the clock
-                checked_at = None
-            failed = _append_with_retry(journal, {
-                "status": "pass", "run_id": ledger.run_id, "symbol": packet.symbol,
-                "forced_pass": trader.forced_pass, "checked_at": checked_at,
-            })
-            if failed is not None:
-                result.record_error = f"the PASS could not be journaled: {failed}"
+            result.record_error = _journal_pass(journal, clock, ledger.run_id, packet.symbol,
+                                                trader.forced_pass)
             return result
 
         plan_id: str = decision.plan_id  # the ONLY value that crosses to the order path
@@ -343,6 +390,6 @@ def _write_record(journal: Journal, symbol: str, run_id: str, started: datetime,
             run_id=run_id, symbol=symbol, checked_at=started.astimezone(NY),
             coverage=rec["coverage"], packet=rec["packet"], debate=rec["debate"],
             trader=rec["trader"], result=rec["result"], error=rec["error"],
-            started=rec["started"]))
+            started=rec["started"], plan_gate=rec["plan_gate"]))
     except Exception:  # noqa: BLE001 - a record never changes the decision
         pass

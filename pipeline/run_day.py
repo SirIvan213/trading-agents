@@ -46,8 +46,11 @@ The day (New York time, the NYSE calendar in tools/market_calendar.py):
      minutes before the close alerts; then a final pass, and exiting with anything still
      open alerts. It journals `run_day_end` with the day's counts.
 A decision counts when it starts (run_decision's before_analysts hook, after the free SEC
-check). Each ticket is asked in the watched terminal until the moment the decision was
-counted + max_plan_age_s (never after the plan's expiry); no answer by then is declined.
+check and the free plan gate). A symbol the plan gate passes on (#297: plan_exit refused every
+setup, so no model is called) is journaled as a PASS with pre_ai true, is not counted, and,
+like a #170 skip, is not checked again that day. Each ticket is asked in the watched terminal
+until the moment the decision was counted + max_plan_age_s (never after the plan's expiry);
+no answer by then is declined.
 With limits.approval_mode "auto_paper" (#285; paper true, never with a live flag, else
 REFUSED) run_day answers the tickets itself: each is still printed and journaled, and every
 check after the answer is unchanged (pipeline.order_flow.AutoPaperApprover).
@@ -243,7 +246,8 @@ class Day:
     pulse_s: float | None = None  # the background heartbeat's period (None: HEARTBEAT_S)
     listings: dict[str, dict] = field(default_factory=dict)
     reporting: dict[str, dict] = field(default_factory=dict)
-    skipped: set[str] = field(default_factory=set)  # SymbolSkipped today (#170): not retried
+    # SymbolSkipped (#170) or passed by the plan gate (#297) today: not retried, not counted
+    skipped: set[str] = field(default_factory=set)
     reconciler: Any | None = None  # with a broker: pipeline.reconcile.Reconciler (#155)
     # the reconciler's own client (verified every pass), so a decision's verify never blinds
     # it; None: it shares `broker` (tests)
@@ -552,6 +556,14 @@ def decide_one(day: Day, symbol: str, limits: Any) -> str | None:
     except Exception as exc:  # noqa: BLE001 - one decision's crash never ends the day
         day.alert(f"decision for {symbol} failed ({type(exc).__name__})", symbol=symbol)
         return api_verdict(day, symbol, None)
+    if getattr(result, "pre_ai", False) is True:  # #297: not a decision, nothing counted
+        day.skipped.add(symbol)  # not checked again today, like a #170 skip
+        gate = result.plan_gate
+        day.write(f"{symbol}: PASS before the AI (no_plans: {gate.reason}); no model called, "
+                  "not counted as a decision")
+        if getattr(result, "record_error", None):
+            day.alert(f"{symbol}: {result.record_error}", symbol=symbol)
+        return api_verdict(day, symbol, result)  # closes the API window; no call was made
     if day.terminal.last_timed_out:
         day.note("run_day_approval_timeout", symbol=symbol, run_id=result.ledger_run_id)
     if getattr(result, "record_error", None):
@@ -1020,13 +1032,15 @@ def started_today(journal: Journal, today: date) -> bool:
 
 
 def skipped_today(journal: Journal, today: date) -> set[str]:
-    """Symbols run_decision skipped today before any analyst (#170), from the journal, so a
-    restarted run_day does not check them again."""
+    """Symbols run_decision settled today before any analyst, from the journal, so a
+    restarted run_day does not check them again: skipped (#170), or a PASS the plan gate
+    decided (#297: forced_pass "no_plans" with pre_ai true)."""
     out = set()
     for e in journal.entries():
         at = e.get("checked_at")
-        if e.get("status") == "skipped" and isinstance(at, str) and isinstance(
-                e.get("symbol"), str):
+        before_ai = e.get("status") == "skipped" or (
+            e.get("status") == "pass" and e.get("pre_ai") is True)
+        if before_ai and isinstance(at, str) and isinstance(e.get("symbol"), str):
             try:
                 if datetime.fromisoformat(at).astimezone(NY).date() == today:
                     out.add(e["symbol"])

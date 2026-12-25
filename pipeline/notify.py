@@ -718,7 +718,10 @@ def summary_message(entries: list[dict], orders: Mapping[str, OrderState], today
     buys = {e.get("run_id") for e in entries
             if e.get("status") in BUY_OUTCOMES and e.get("run_id") and on_day(e)}
     passes = sum(1 for e in entries if e.get("status") == "pass" and on_day(e)
-                 and e.get("run_id") not in failed_runs)
+                 and e.get("run_id") not in failed_runs and e.get("pre_ai") is not True)
+    # #297: PASSes the plan gate settled before any model call; not decisions
+    pre_ai = sum(1 for e in entries if e.get("status") == "pass" and on_day(e)
+                 and e.get("pre_ai") is True)
     skips = sum(1 for e in entries if e.get("status") == "skipped" and on_day(e))
     sent = [o for o in orders.values() if o.sent and o.approved_at.astimezone(NY).date() == today]
     closed = [o for o in orders.values() if o.status == CLOSED and o.last_at is not None
@@ -738,7 +741,8 @@ def summary_message(entries: list[dict], orders: Mapping[str, OrderState], today
     lines = [
         f"Day {today.isoformat()} ended: {reason}.",
         f"Decisions {counts.get('decisions', 'n/a')}: BUY {len(buys)}, PASS {passes}, "
-        f"failed {len(failed)}, skipped {skips}.",
+        f"failed {len(failed)}, skipped {skips}."
+        + (f" No plan before the AI (not decisions) {pre_ai}." if pre_ai else ""),
         *([f"Failed on the Claude API (not a PASS) {len(failed)}: " + "; ".join(
             f"{e.get('symbol') or '?'} {e.get('failure_class') or '?'}" for e in failed[:10])
            + ("; ..." if len(failed) > 10 else "") + "."] if failed else []),

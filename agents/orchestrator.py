@@ -20,6 +20,7 @@ from agents.schemas import (
     CallRecord,
     DecisionPacket,
     ExitPlanRecord,
+    PlanAttempt,
     ReasonCode,
 )
 from agents.sentiment import run_sentiment
@@ -78,7 +79,7 @@ async def _one(
     executor: ThreadPoolExecutor,
     cancel: threading.Event,
     extra: dict[str, Any],
-) -> tuple[Any, AgentRunRecord, list[ExitPlanRecord]]:
+) -> tuple[Any, AgentRunRecord, list[ExitPlanRecord], list[PlanAttempt]]:
     """Run one analyst; any exception or timeout becomes a neutral report, never a raise."""
     calls: list[CallRecord] = []
     started = time.monotonic()
@@ -99,7 +100,8 @@ async def _one(
             reason=run.reason, reason_code=run.reason_code, duration_ms=run.duration_ms,
             calls=run.calls, retries=run.retries,
         )
-        return run.report, record, (list(run.exit_plans) if run.ok else [])
+        return (run.report, record, (list(run.exit_plans) if run.ok else []),
+                list(run.plan_attempts))
     except asyncio.CancelledError:
         cancel.set()  # the orchestrator itself was cancelled: stop the worker cooperatively
         raise
@@ -116,7 +118,7 @@ async def _one(
             reason=reason, reason_code=code, duration_ms=int((time.monotonic() - started) * 1000),
             calls=list(calls),
         )
-        return neutral_report(agent, symbol, reason), record, []
+        return neutral_report(agent, symbol, reason), record, [], []
 
 
 async def run_analysts(
@@ -180,11 +182,12 @@ async def run_analysts(
         for ev in cancels.values():  # also covers cancellation of run_analysts itself
             ev.set()
         executor.shutdown(wait=False)  # never block on a timed-out worker
-    reports = {a: r for a, (r, _, _) in zip(AGENTS, results, strict=True)}
-    runs = {a: rec for a, (_, rec, _) in zip(AGENTS, results, strict=True)}
+    reports = {a: r for a, (r, _, _, _) in zip(AGENTS, results, strict=True)}
+    runs = {a: rec for a, (_, rec, _, _) in zip(AGENTS, results, strict=True)}
     if ledger is not None:  # a late write from a timed-out worker is refused after this
         ledger.seal(accept=runs["technical"].ok)
-    plans = {a: p for a, (_, _, p) in zip(AGENTS, results, strict=True)}
+    plans = {a: p for a, (_, _, p, _) in zip(AGENTS, results, strict=True)}
+    attempts = {a: t for a, (_, _, _, t) in zip(AGENTS, results, strict=True)}
     return DecisionPacket(
         symbol=sym,
         as_of=now.astimezone(NY).isoformat(),
@@ -194,4 +197,5 @@ async def run_analysts(
         exit_plans=(
             [p for p in plans["technical"] if p.symbol == sym] if runs["technical"].ok else []
         ),
+        plan_attempts=attempts["technical"],  # #386: context only, refused calls included
     )
