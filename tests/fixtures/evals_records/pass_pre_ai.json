@@ -1,0 +1,73 @@
+{
+  "schema": 1,
+  "run_id": "0000000000000a03",
+  "symbol": "CCC",
+  "checked_at": "2026-12-29T10:29:02-05:00",
+  "coverage": {
+    "covered": true,
+    "reason": null,
+    "last_item_202": "2026-11-05",
+    "fetch_failed": false
+  },
+  "analysts": {},
+  "packet_ok": null,
+  "exit_plans": [],
+  "debate": null,
+  "trader": {
+    "symbol": "CCC",
+    "action": "PASS",
+    "plan_id": null,
+    "confidence": 0.0,
+    "reasoning": "synthetic",
+    "ok": true,
+    "forced_pass": "no_plans",
+    "run": null
+  },
+  "proposal": null,
+  "outcome": {
+    "status": "pass",
+    "record_error": false,
+    "approval": null,
+    "sent": null
+  },
+  "timings_ms": {},
+  "time_budget_s": {
+    "max_plan_age_s": 300
+  },
+  "error": null,
+  "plan_attempts": [],
+  "plan_gate": {
+    "status": "no_plans",
+    "reason": "plan_exit refused every setup",
+    "checked_at": "2026-12-29T10:29:03-05:00",
+    "attempts": [
+      {
+        "setup": "orb",
+        "structure_level": "or_low",
+        "reward_multiple": null,
+        "ok": false,
+        "error": false,
+        "reason": "entry must be above structure (long only)",
+        "plan_id": null
+      },
+      {
+        "setup": "level",
+        "structure_level": "session_low",
+        "reward_multiple": null,
+        "ok": false,
+        "error": false,
+        "reason": "risk below 1.0 x ATR",
+        "plan_id": null
+      },
+      {
+        "setup": "level",
+        "structure_level": "vwap",
+        "reward_multiple": null,
+        "ok": false,
+        "error": false,
+        "reason": "entry must be above structure (long only)",
+        "plan_id": null
+      }
+    ]
+  }
+}

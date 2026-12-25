@@ -66,7 +66,8 @@ GATEWAY_NAMES: dict[str, dict[str, frozenset[str]]] = {
     "evals.weekly": {"evals.baseline": frozenset({"MAX_DECISIONS", "PER_CYCLE", "cycle_scans",
                                                  "report"}),
                      "tools.bars": frozenset()},
-    "evals.passes": {"evals.baseline": frozenset({"choose", "money", "run", "simulate"}),
+    "evals.passes": {"evals.baseline": frozenset({"choose", "menu", "money", "run",
+                                                 "simulate"}),
                      "tools.bars": frozenset()}}
 DYNAMIC = ("exec", "eval", "compile", "__import__", "import_module", "run_module",
            "run_path")

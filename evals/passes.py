@@ -9,11 +9,16 @@ evals.bars --journal <copy> --decisions --baseline fetches, after #362). Pre-reg
   - decisions: one per run_id the agents journaled (a PASS, a no_order, an approval, a
     refusal at the re-check, a declined or timed-out ticket), as evals.weekly counts them.
     BUY or PASS is the Trader's action in the record (the journal's status without one).
-    A PASS is "fatal Bear" when the Trader's forced_pass code is fatal_bear, "forced
-    (other)" for any other code (analyst_failed, no_plans, ...), else a chosen PASS. A BUY's
-    fate: sent; refused at the re-check ("price moved" apart); changed after approval;
-    approved, not sent; timed out (a run_day_approval_timeout entry for the run); declined;
-    no order (by stage, "price moved" apart);
+    A PASS is grouped by its plan ledger first, then by the Trader's forced_pass code
+    (evals.classify, #387): "no plan (tools)" when the technical run finished with an empty
+    ledger, whatever the code; "every plan extended (tools)" when no plan's labels say
+    extended false; otherwise "fatal Bear" for fatal_bear, "forced (other)" for any other
+    code (analyst_failed, ...), else a chosen PASS. A PASS the plan gate decided before the
+    analysts (#297: `pre_ai: true`) is its own group, "no plan, before the AI", and is not a
+    decision (rule 6): it is left out of the decision count. A BUY's fate: sent; refused
+    at the re-check ("price moved" apart); changed after approval; approved, not sent;
+    timed out (a run_day_approval_timeout entry for the run); declined; no order (by stage,
+    "price moved" apart);
   - the plan replayed: for a BUY, the plan the Trader chose (its plan_id in the record's plan
     ledger, exactly as the tools built it: the Trader picks no multiple). For a PASS, the
     plan B0's rule picks from that decision's ledger (evals.baseline.choose: none when every
@@ -46,6 +51,15 @@ evals.bars --journal <copy> --decisions --baseline fetches, after #362). Pre-reg
       same ledger: the agents' own decisions, at their send time, no limits on either side;
         only the choice differs: the agents' (the BUY's plan, or none for a PASS) against
         B0's rule over the same ledger, on the decisions where either side picked a plan.
+Not pre-registered, a separate check (#387): B0's menu at the agents' decision time. For each
+PASS in "no plan (tools)", "no plan, before the AI" or "every plan extended (tools)",
+evals.baseline.menu runs on the cached 1-minute bars completed by the decision's time (the
+packet's as_of, debate.as_of in the record; the plan gate's checked_at for a pre-AI PASS),
+evals.baseline.choose picks, and the pick is replayed as above, sent at the decision's end.
+The agents never saw these plans, so the check is in no group, BUY - PASS, as_traded or
+same_ledger. Per record it gives B0's plan, its outcome, and whether plan_exit was asked for
+that setup (the record's plan_attempts, #386, or the gate's attempts for a pre-AI PASS; from
+a record before #386 only a ledger plan of that setup says yes, else "unknown").
 Model output never sets a price here: the plans are the tools', the choice is a plan_id or
 B0's rule.
 """
@@ -60,8 +74,20 @@ from pathlib import Path
 from typing import Any
 
 from evals.barcache import CLOSE, DEFAULT_CACHE, NY, OPEN, BarCache, MissingBars, flat_by_time
-from evals.baseline import choose, money, simulate
+from evals.baseline import choose, menu, money, simulate
 from evals.baseline import run as b0_run
+from evals.classify import (
+    CHOSEN,
+    EXTENDED,
+    FATAL_BEAR,
+    FORCED,
+    NO_PLAN,
+    PRE_AI,
+    asked,
+    is_pre_ai,
+    pass_group,
+    readable_plans,
+)
 from evals.costs import FeeSchedule, load_fees
 from evals.source import EvalsError, aware, dec, load, to_json, write_text
 from evals.stats import difference, summarize
@@ -74,25 +100,32 @@ BUY_STATUSES = frozenset({"no_order", "approved_not_sent", "declined",
 DECISIONS = BUY_STATUSES | {"pass"}
 TIMEOUT = "run_day_approval_timeout"
 TIMINGS = ("analysts", "debate", "trader")
-GROUPS = ("BUY", "PASS", "PASS: fatal Bear", "PASS: forced (other)")
-SETUPS = ("orb", "level")
-FATAL = "fatal_bear"
+GROUPS = ("BUY", CHOSEN, FATAL_BEAR, FORCED, NO_PLAN, EXTENDED, PRE_AI)
+# the separate check of B0's menu at the decision time (#387)
+MENU_CHECKED = (NO_PLAN, PRE_AI, EXTENDED)
+NO_PLANS = (NO_PLAN, PRE_AI)
+SETUP_KINDS = ("ORB", "VWAP", "session_low", "other levels")
+# fewer filled plans than this: too few to conclude anything (#334 section 5: at least 40
+# B0 samples before a rule applies, as evals.weekly RULE_SAMPLES)
+MIN_SAMPLE = 40
 REPLAYED_AS_TRADED = ("sent", "no order: price moved", "refused at the re-check: price moved")
 
 
-def _plans(record: Mapping[str, Any] | None) -> list[dict]:
-    """The record's plan ledger, each plan as evals.baseline.choose reads it; a plan it
-    could not read (another setup, no suggested multiple, a missing price) is left out."""
-    plans = record.get("exit_plans") if isinstance(record, Mapping) else None
-    out = []
-    for p in plans if isinstance(plans, list) else []:
-        if isinstance(p, Mapping) and p.get("setup") in SETUPS \
-                and isinstance(p.get("labels"), Mapping) \
-                and dec(p["labels"].get("suggested_multiple")) is not None \
-                and all(dec(p.get(k)) is not None for k in ("entry", "stop", "target",
-                                                           "risk_per_share")):
-            out.append({**p, "structure": str(p.get("structure_level") or "")})
-    return out
+_plans = readable_plans
+
+
+def menu_time(record: Mapping[str, Any] | None,
+              entries: Sequence[Mapping[str, Any]]) -> datetime | None:
+    """The decision's time for B0's menu (#387): the packet's as_of (debate.as_of), else the
+    plan gate's checked_at (a pre-AI PASS), else a pre-AI pass entry's checked_at."""
+    if isinstance(record, Mapping):
+        for part in ("debate", "plan_gate"):
+            got = record.get(part)
+            key = "as_of" if part == "debate" else "checked_at"
+            if isinstance(got, Mapping) and aware(got.get(key)) is not None:
+                return aware(got.get(key))
+    return next((aware(e.get("checked_at")) for e in entries if e.get("pre_ai") is True
+                 and aware(e.get("checked_at")) is not None), None)
 
 
 def off_multiple(plan: Mapping[str, Any] | None) -> bool:
@@ -166,6 +199,8 @@ def decisions(entries: Iterable[dict], records: Mapping[str, dict]) -> list[dict
         plans = _plans(rec)
         rule_plan, rule_why = choose(plans) if plans else (
             None, "no record" if rec is None else "no valid plan")
+        pre_ai = action == "PASS" and is_pre_ai(es, rec)
+        at = menu_time(rec, es)
         if action == "BUY":
             group = "BUY"
             sent = any(e.get("client_order_id") in submitted for e in es
@@ -176,12 +211,14 @@ def decisions(entries: Iterable[dict], records: Mapping[str, dict]) -> list[dict
             why = None if plan else ("no record" if rec is None else "the chosen plan is "
                                      "not in the record's ledger")
         else:
-            group = ("PASS: fatal Bear" if code == FATAL
-                     else "PASS: forced (other)" if code else "PASS")
+            group = pass_group(rec, code, pre_ai=pre_ai)
             kind, plan, why = group, rule_plan, rule_why
         rows.append({"run_id": rid, "day": when.astimezone(NY).date(), "at": when,
                      "symbol": str(first.get("symbol") or "").strip().upper(),
                      "action": action, "group": group, "kind": kind, "forced_pass": code,
+                     "decision": not pre_ai, "menu_at": at,
+                     "menu_sent_at": decision_end(rec, {"as_of": at.isoformat()})
+                     if at else None,
                      "plan": plan, "no_plan": why, "rule_plan": rule_plan,
                      "rule_no_plan": rule_why, "has_record": rec is not None,
                      "off_multiple": off_multiple(plan),
@@ -351,6 +388,81 @@ def sensitivity(rows: Sequence[dict], entries: list[dict], cache: BarCache, limi
                                  == flat_by_time(r["day"], limits))}
 
 
+# ---- B0's menu at the agents' decision time (#387): a separate check ------------------
+
+def setup_kind(plan: Mapping[str, Any]) -> str:
+    """ORB, VWAP, session_low, or other levels (the level's price_levels name)."""
+    if plan.get("setup") == "orb":
+        return "ORB"
+    structure = str(plan.get("structure") or "")
+    return "VWAP" if structure == "vwap" else structure if structure == "session_low" \
+        else "other levels"
+
+
+def menu_pick(row: Mapping[str, Any], record: Mapping[str, Any] | None, cache: BarCache,
+              limits: Limits, fees: FeeSchedule) -> dict:
+    """One PASS: B0's menu on the bars completed by the decision's time, its pick, and the
+    pick replayed from the decision's end (module docstring)."""
+    out: dict[str, Any] = {"run_id": row["run_id"], "day": row["day"],
+                           "symbol": row["symbol"], "group": row["group"],
+                           "at": row["menu_at"], "found": None, "plans": 0}
+    if row["menu_at"] is None:
+        return {**out, "replay": {"outcome": "no plan", "why": NO_TIME}}
+    try:
+        bars = cache.minute(row["symbol"], row["day"])
+    except MissingBars as exc:
+        return {**out, "replay": {"outcome": "bars missing",
+                                  "missing": (exc.timeframe, exc.symbol, exc.day)}}
+    plans, why = menu(row["symbol"], bars, row["menu_at"], limits)
+    pick, why = choose(plans) if plans else (None, why)
+    out["plans"] = len(plans)
+    if pick is None:
+        return {**out, "replay": {"outcome": "no plan", "why": why}}
+    found = {"setup": pick["setup"], "structure": pick["structure"],
+             "kind": setup_kind(pick), "entry": dec(pick["entry"]),
+             "stop": dec(pick["stop"]), "target": dec(pick["target"]),
+             "risk_per_share": dec(pick["risk_per_share"]),
+             "multiple": dec(pick["reward_to_risk"])}
+    return {**out, "found": found,
+            "asked": asked(record, pick["setup"], pick["structure"],
+                           pre_ai=row["group"] == PRE_AI),
+            "replay": replay(pick, None, row["menu_sent_at"], row["symbol"], row["day"],
+                             cache, limits, fees)}
+
+
+def _menu_summary(items: Sequence[dict], **kw) -> dict:
+    found = [i for i in items if i["found"] is not None]
+    stats = _group_stats(found, **kw)
+    counts: dict[str, int] = {}
+    for i in found:
+        counts[i["asked"]] = counts.get(i["asked"], 0) + 1
+    return {"passes": len(items),
+            "by_group": {g: sum(1 for i in items if i["group"] == g)
+                         for g in dict.fromkeys(i["group"] for i in items)},
+            "with_b0_plan": len(found),
+            "not_known": sum(1 for i in items if i["replay"]["outcome"] == "bars missing"
+                             or i["replay"].get("why") == NO_TIME),
+            **{k: stats[k] for k in ("filled", "mean_r", "win_rate", "intervals",
+                                     "outcomes")},
+            "by_setup": {k: _group_stats([i for i in found if i["found"]["kind"] == k], **kw)
+                         for k in SETUP_KINDS},
+            "asked": dict(sorted(counts.items())),
+            "too_small": stats["filled"] < MIN_SAMPLE}
+
+
+def menu_check(rows: Sequence[dict], records: Mapping[str, dict], cache: BarCache,
+               limits: Limits, fees: FeeSchedule, **kw) -> dict:
+    """B0's menu at the decision time for each PASS the tools settled (module docstring):
+    the no-plan PASSes (after or before the AI) and the every-plan-extended ones apart."""
+    items = [menu_pick(r, records.get(r["run_id"]), cache, limits, fees)
+             for r in rows if r["group"] in MENU_CHECKED]
+    return {"no_plan": _menu_summary([i for i in items if i["group"] in NO_PLANS], **kw),
+            "extended": _menu_summary([i for i in items if i["group"] == EXTENDED], **kw),
+            "min_sample": MIN_SAMPLE, "rows": items,
+            "missing": sorted({i["replay"]["missing"] for i in items
+                               if i["replay"]["outcome"] == "bars missing"})}
+
+
 def report(entries: list[dict], records: Mapping[str, dict], cache: BarCache,
            limits: Limits, fees: FeeSchedule, **kw) -> dict:
     rows = _replays(decisions(entries, records), cache, limits, fees, CLOSE)
@@ -361,8 +473,10 @@ def report(entries: list[dict], records: Mapping[str, dict], cache: BarCache,
     own_missing = sorted({rp["missing"] for r in rows for rp in (r["replay"], r["rule_replay"])
                           if rp.get("outcome") == "bars missing"})
     traded = as_traded(rows, entries, cache, limits, fees, **kw)
-    return {"decisions": len(rows),
-            "without_record": sum(1 for r in rows if not r["has_record"]),
+    check = menu_check(rows, records, cache, limits, fees, **kw)
+    decided = [r for r in rows if r["decision"]]
+    return {"decisions": len(decided), "pre_ai": len(rows) - len(decided),
+            "without_record": sum(1 for r in decided if not r["has_record"]),
             "off_multiple": sum(1 for r in rows if r["off_multiple"]),
             "groups": groups, "buy_by_fate": kinds,
             "buy_vs_pass": _buy_vs_pass(rows, **kw),
@@ -370,8 +484,11 @@ def report(entries: list[dict], records: Mapping[str, dict], cache: BarCache,
             "flat_by_open": sensitivity(rows, entries, cache, limits, fees, **kw),
             "rows": [{k: v for k, v in r.items() if k not in ("plan", "rule_plan")}
                      for r in rows],
+            "menu_check": check,
             "decisions_missing": own_missing, "b0_missing": traded["missing"],
-            "missing": sorted(set(own_missing) | set(traded["missing"]))}
+            "menu_missing": check["missing"],
+            "missing": sorted(set(own_missing) | set(traded["missing"])
+                              | set(check["missing"]))}
 
 
 def _c(v: object) -> str:
@@ -386,19 +503,24 @@ def _ci(intervals: Sequence[Mapping]) -> str:
 def render(rep: Mapping[str, Any]) -> str:
     lines = [f"PASS scoring: {rep['decisions']} decisions ({rep['without_record']} without a "
              "record), each decision's plan replayed on 1-minute bars (B0's fill rules, "
-             "sent at the decision's end, filled at the allowance).", ""]
+             "sent at the decision's end, filled at the allowance)."
+             + (f" Also {rep['pre_ai']} PASSes the plan gate decided before the AI (#297): "
+                "not decisions, shown as their own group." if rep["pre_ai"] else ""), ""]
     if rep["missing"]:
         lines += [f"Bar files missing from the cache: {len(rep['decisions_missing'])} for the "
                   f"decisions' plans (those are not replayed), {len(rep['b0_missing'])} for "
-                  "B0. Fetch with python -m evals.bars --journal <copy> --decisions "
-                  "--baseline --fetch (after Ivan's rule 6 approval, #362).", ""]
+                  f"B0, {len(rep['menu_missing'])} for B0's menu at the decision time. Fetch "
+                  "with python -m evals.bars --journal <copy> --decisions --baseline --fetch "
+                  "(after Ivan's rule 6 approval, #362):"]
+        lines += [f"  {tf} {sym} {day}" for tf, sym, day in rep["missing"]]
+        lines.append("")
     if rep["off_multiple"]:
         lines += [f"{rep['off_multiple']} replayed plans were not at their suggested "
                   "multiple: replayed as recorded.", ""]
-    lines.append("Group (mean R over filled plans) decisions  filled  mean R    win rate  "
+    lines.append(f"{'Group (mean R over filled plans)':<37}  rows  filled  mean R    win rate  "
                  "intervals")
     for name, g in rep["groups"].items():
-        lines.append(f"  {name:<31}{g['decisions']:>9}{g['filled']:>8}  {_c(g['mean_r']):<9} "
+        lines.append(f"  {name:<35}{g['decisions']:>6}{g['filled']:>8}  {_c(g['mean_r']):<9} "
                      f"{_c(g['win_rate']):<9} {_ci(g['intervals'])}")
     lines.append("")
     for name, g in rep["groups"].items():
@@ -433,15 +555,61 @@ def render(rep: Mapping[str, Any]) -> str:
               "its open instead of its close: "
               + ", ".join(f"{g} mean R {_c(s['mean_r'])}" for g, s in fo["groups"].items())
               + f"; BUY - PASS {_c(fo['buy_vs_pass'])}; agents - B0 as traded "
-              f"{_c(fo['as_traded'])}, same ledger {_c(fo['same_ledger'])}.", "",
-              "Replayed plans (day, symbol, group, plan, outcome, R):"]
+              f"{_c(fo['as_traded'])}, same ledger {_c(fo['same_ledger'])}.", ""]
+    lines += render_menu_check(rep["menu_check"])
+    lines += ["", "Replayed plans (day, symbol, group, plan, outcome, R):"]
     for r in rep["rows"]:
         rp = r["replay"]
         what = rp.get("why") or rp.get("exit_reason") or ""
-        lines.append(f"  {r['day']} {r['symbol']:<6} {r['kind']:<26} "
+        lines.append(f"  {r['day']} {r['symbol']:<6} {r['kind']:<33} "
                      f"{_c(rp.get('plan_id')):<7} {rp['outcome']:<14} "
                      f"{_c(rp.get('r_net')):<8} {what}"[:160].rstrip())
     return "\n".join(lines) + "\n"
+
+
+def _menu_lines(name: str, m: Mapping[str, Any], min_sample: int) -> list[str]:
+    groups = ", ".join(f"{g} {n}" for g, n in m["by_group"].items()) or "none"
+    lines = [f"  {name}: {m['passes']} ({groups}). B0's menu found a plan in "
+             f"{m['with_b0_plan']}; {m['not_known']} not known (bars missing or no decision "
+             f"time). Filled {m['filled']}, mean R {_c(m['mean_r'])}, win rate "
+             f"{_c(m['win_rate'])}, {_ci(m['intervals'])}."]
+    if m["with_b0_plan"]:
+        lines.append("    outcomes: " + ", ".join(f"{k} {v}" for k, v in
+                                                  m["outcomes"].items()))
+        lines.append("    by setup: " + "; ".join(
+            f"{k} {g['decisions']} (filled {g['filled']}, mean R {_c(g['mean_r'])})"
+            for k, g in m["by_setup"].items()))
+        lines.append("    plan_exit asked for B0's setup: " + ", ".join(
+            f"{k} {v}" for k, v in m["asked"].items()))
+    if m["passes"] and m["too_small"]:
+        lines.append(f"    Too small to conclude anything: {m['filled']} filled plans, "
+                     f"fewer than {min_sample}.")
+    return lines
+
+
+def render_menu_check(mc: Mapping[str, Any]) -> list[str]:
+    """The separate check of B0's menu at the decision time (#387)."""
+    lines = ["B0's menu at the agents' decision time (#387, a separate check: the agents "
+             "never saw these plans, so they are in no group above, nor in BUY - PASS, as "
+             "traded or same ledger). Each PASS the tools settled, B0's menu on the bars "
+             "completed by the decision's time, its pick replayed from the decision's end:"]
+    lines += _menu_lines("No-plan PASSes", mc["no_plan"], mc["min_sample"])
+    lines += _menu_lines("Every-plan-extended PASSes", mc["extended"], mc["min_sample"])
+    if any(i["found"] is not None and i["asked"] == "unknown" for i in mc["rows"]):
+        lines.append("  \"unknown\": the record is from before #386, so no plan_exit attempt is "
+                     "recorded (the technical report's text is not read).")
+    lines.append("  Per PASS (day, symbol, group, B0's plan: setup entry stop risk/share "
+                 "x multiple, asked, outcome, R):")
+    for i in mc["rows"]:
+        f, rp = i["found"], i["replay"]
+        plan = (f"{f['setup']}/{f['structure']} {f['entry']} {f['stop']} "
+                f"{f['risk_per_share']} x{f['multiple']} asked {i['asked']}"
+                if f else f"none ({rp.get('why') or rp['outcome']})")
+        tail = f" {rp['outcome']} {_c(rp.get('r_net'))} {rp.get('exit_reason') or ''}" \
+            if f else (" bars missing" if rp["outcome"] == "bars missing" else "")
+        lines.append(f"    {i['day']} {i['symbol']:<6} {i['group'][6:]:<28} {plan}"
+                     f"{tail}".rstrip())
+    return lines
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -139,7 +139,7 @@ def test_groups_and_fates_from_the_real_entry_shapes():
     assert {k: rows[k]["group"] for k in ("fatal", "failed", "noplans", "chosen",
                                           "norecord")} == {
         "fatal": "PASS: fatal Bear", "failed": "PASS: forced (other)",
-        "noplans": "PASS: forced (other)", "chosen": "PASS",
+        "noplans": "PASS: no plan (tools)", "chosen": "PASS",
         "norecord": "PASS: fatal Bear"}  # the journal's code when there is no record
     assert rows["norecord"]["no_plan"] == "no record" and not rows["norecord"]["has_record"]
     assert rows["lost"]["no_plan"] == "the chosen plan is not in the record's ledger"

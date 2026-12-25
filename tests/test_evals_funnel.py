@@ -38,8 +38,11 @@ def entry(status, rid, symbol="AAA", when: datetime | None = None, **kw) -> dict
 
 
 def plan(pid="plan-1", extended=False, risk="1.40", as_of: datetime | None = None) -> dict:
-    return {"plan_id": pid, "entry": "100.00", "risk_per_share": risk,
-            "as_of": (as_of or ny("10:00")).isoformat(), "labels": {"extended": extended}}
+    stop = D("100.00") - D(risk)
+    return {"plan_id": pid, "setup": "orb", "structure_level": "or_low", "entry": "100.00",
+            "stop": str(stop), "target": str(D("100.00") + D(risk)), "risk_per_share": risk,
+            "as_of": (as_of or ny("10:00")).isoformat(),
+            "labels": {"extended": extended, "suggested_multiple": "1"}}
 
 
 def record(rid, action="PASS", plans=(), pid=None, forced=None) -> dict:
@@ -66,13 +69,17 @@ def test_scans_count_the_entry_window_only():
 
 
 def test_the_reasons_a_pass_and_an_unsent_buy_are_lost():
-    records = {"f": record("f", forced="fatal_bear"), "a": record("a", forced="analyst_failed"),
+    failed = {"technical": {"run": {"ok": False}}}  # its ledger says nothing about the tools
+    records = {"f": record("f", plans=[plan()], forced="fatal_bear"),
+               "a": {**record("a", forced="analyst_failed"), "analysts": failed},
                "x": record("x", plans=[plan(extended=True)]),
-               "c": record("c", plans=[plan()])}
+               "c": record("c", plans=[plan()]),
+               # #387: an empty ledger is the tools' verdict, whatever the code
+               "nf": record("nf", forced="fatal_bear"), "nn": record("nn", forced="no_plans")}
     buys = ("pm", "pos", "rpm", "rpos", "risk", "late", "dec", "chg", "unsent", "spos",
             "sexp", "jexp", "lock", "auto", "both")
     records |= {b: record(b, "BUY", plans=[plan()], pid="plan-1") for b in buys}
-    entries = [entry("pass", r) for r in ("f", "a", "x", "c", "gone")]
+    entries = [entry("pass", r) for r in ("f", "a", "x", "c", "gone", "nf", "nn")]
     # decide.py writes checked_at None when the clock fails (no `at`): the record's time
     # counts, and a journal_locked's proposal_checked_at
     records["norec"] = {"run_id": "norec", "checked_at": ny("10:01").isoformat()}
@@ -110,11 +117,12 @@ def test_the_reasons_a_pass_and_an_unsent_buy_are_lost():
               reason="already 1 open position(s) (max 1); max trades per day"),
         entry("skipped", "s")]
     rows = {r["run_id"]: r for r in fn.decisions(entries, records)}
-    assert {k: rows[k]["why"] for k in ("f", "a", "x", "c", "norec", "gone")} == {
+    assert {k: rows[k]["why"] for k in ("f", "a", "x", "c", "norec", "gone", "nf",
+                                        "nn")} == {
         "f": "forced: fatal_bear", "a": "forced: analyst_failed",
-        "x": "chosen PASS, no plan the tools allowed", "c": "chosen PASS with a plan to buy",
-        "norec": "chosen PASS, no plan the tools allowed",
-        "gone": "chosen PASS (no record)"}
+        "x": "every plan extended (tools)", "c": "chosen PASS with a plan to buy",
+        "norec": "no plan (tools)", "gone": "chosen PASS (no record)",
+        "nf": "no plan (tools)", "nn": "no plan (tools)"}
     assert {k: rows[k]["why"] for k in buys} == {
         "pm": "no order: price moved", "pos": "no order: the one-position limit",
         "rpm": "refused at the re-check: price moved",
@@ -201,8 +209,9 @@ def test_the_steps_from_scan_to_close(tmp_path):
     steps = {s["step"]: s for s in rep["steps"]}
     assert [s["n"] for s in rep["steps"]] == [52, 4, 2, 1, 1, 1, 1]  # 47 + 3, 1 + 1
     assert steps["candidates (day, symbol)"]["lost"] == {
-        "skipped": 1, "the decision or token cap bound that day": 1}
-    assert steps["decisions"]["lost"] == {"forced: fatal_bear": 1}
+        "skipped: SEC reporting check (#170)": 1,
+        "the decision or token cap bound that day": 1}
+    assert steps["decisions"]["lost"] == {"no plan (tools)": 1}  # fatal_bear, empty ledger
     assert steps["BUY"]["lost"] == {} and steps["closed"]["lost"] == {}
     assert rep["decided_not_scanned"] == 0
 

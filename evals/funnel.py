@@ -9,14 +9,20 @@ Reads a journal copy and its decision records only (no bars, no request). Counte
     outside it); the symbols each one checked (rejected + candidates) and why the rejected
     ones failed: rejected_by_reason (a symbol can fail several filters) and only_failure
     (the symbols that failed that filter alone). Failed scans are counted apart;
-  - candidates: each (day, symbol) any of those scans named. Those never decided: skipped
-    (a `skipped` entry, #170), on a day the decision or token cap bound, or not reached
-    (the per-cycle limit, the ranking, the entry window's end);
+  - candidates: each (day, symbol) any of those scans named. Those never decided: no plan
+    before the AI (a PASS the plan gate decided, `pre_ai: true`, #297: not a decision under
+    rule 6), skipped (a `skipped` entry, split by its kind: the SEC reporting check, #170,
+    which writes no `skip`; the event gate, #230, `skip: "event_gate"`, by its `gate_scope`:
+    the symbol's own events, or the day's calendar that could prove no symbol clear), on a
+    day the decision or token cap bound, or not reached (the per-cycle limit, the ranking,
+    the entry window's end);
   - decisions: each run_id the agents journaled (a PASS, a no_order, an approval, a
     refusal), BUY or PASS by the Trader's action in its record (the journal's status
-    without one). PASS reasons: the Trader's forced_pass code (fatal_bear, analyst_failed,
-    no_plans, ...), else a chosen PASS, split by whether the tools left a plan to buy (none
-    valid, or every plan extended or its extension unknown: trader.md's mandatory PASS);
+    without one). PASS reasons by the plan ledger first (evals.classify, #387): no plan
+    (tools) when the technical run finished with an empty ledger, whatever the code; every
+    plan extended (tools) when no plan's labels say extended false (trader.md's mandatory
+    PASS); else the Trader's forced_pass code (fatal_bear, analyst_failed, ...), else a
+    chosen PASS with a plan to buy (or without a record);
   - BUY -> sent: a BUY is sent when its order has a `submitting` entry. Not sent: no order
     (by stage; "price moved" and the one-position limit apart), declined, refused by
     auto_paper, timed out (a run_day_approval_timeout entry for the run), refused at the
@@ -50,6 +56,7 @@ from pathlib import Path
 from typing import Any
 
 from evals.barcache import NY, session
+from evals.classify import CHOSEN, EXTENDED, NO_PLAN, is_pre_ai, pass_group
 from evals.costs import load_fees
 from evals.source import EvalsError, aware, dec, load, to_json, write_text
 from evals.trades import Ledger, build
@@ -135,15 +142,6 @@ def _plans(record: Mapping | None) -> list[Mapping]:
     return [p for p in plans if isinstance(p, Mapping)] if isinstance(plans, list) else []
 
 
-def tools_left_a_plan(record: Mapping | None) -> bool | None:
-    """Whether the tools left the Trader a plan it may buy: one valid plan whose labels say
-    extended False. None without a record."""
-    if not isinstance(record, Mapping):
-        return None
-    return any(isinstance(p.get("labels"), Mapping) and p["labels"].get("extended") is False
-               for p in _plans(record))
-
-
 def moved(reason: object) -> dict | None:
     """(ask, entry, allowance) from a price-moved refusal's text, or None."""
     m = MOVED.search(str(reason or ""))
@@ -176,12 +174,44 @@ def send_refusals(entries: Iterable[dict]) -> dict[str, dict]:
     return out
 
 
-def decisions(entries: Sequence[dict], records: Mapping[str, dict]) -> list[dict]:
+def _by_run(entries: Sequence[dict], records: Mapping[str, dict]) -> dict[str, list[dict]]:
     by_run: dict[str, list[dict]] = {}
     for e in entries:
         if e.get("status") in DECISIONS and isinstance(e.get("run_id"), str) \
                 and when(e, records) is not None:
             by_run.setdefault(e["run_id"], []).append(e)
+    return by_run
+
+
+def pre_ai(entries: Sequence[dict], records: Mapping[str, dict]) -> set[tuple[date, str]]:
+    """(day, symbol) of each PASS the plan gate decided before the AI (#297): not
+    decisions."""
+    out = set()
+    for rid, es in _by_run(entries, records).items():
+        if is_pre_ai(es, records.get(rid)):
+            first = min(es, key=lambda e: when(e, records))
+            out.add((when(first, records).astimezone(NY).date(),
+                     str(first.get("symbol") or "").strip().upper()))
+    return out
+
+
+def pass_why(record: Mapping | None, code: object) -> str:
+    """A PASS's reason (module docstring), by the ledger first (evals.classify)."""
+    group = pass_group(record, code, pre_ai=False)
+    if group == NO_PLAN:
+        return "no plan (tools)"
+    if group == EXTENDED:
+        return "every plan extended (tools)"
+    if group == CHOSEN:
+        return "chosen PASS with a plan to buy" if isinstance(record, Mapping) \
+            else "chosen PASS (no record)"
+    return f"forced: {code}"
+
+
+def decisions(entries: Sequence[dict], records: Mapping[str, dict]) -> list[dict]:
+    """One row per decision; a pre-AI PASS (#297) is not one."""
+    by_run = {rid: es for rid, es in _by_run(entries, records).items()
+              if not is_pre_ai(es, records.get(rid))}
     timeouts = {e.get("run_id") for e in entries if e.get("status") == TIMEOUT}
     submitted = {e.get("client_order_id") for e in entries if e.get("status") == "submitting"}
     refused_at_send = send_refusals(entries)
@@ -202,11 +232,7 @@ def decisions(entries: Sequence[dict], records: Mapping[str, dict]) -> list[dict
             "symbol": str(first.get("symbol") or "").strip().upper(), "action": action,
             "has_record": rec is not None}
         if action == "PASS":
-            left = tools_left_a_plan(rec)
-            row["why"] = (f"forced: {code}" if code else
-                          "chosen PASS, no plan the tools allowed" if left is False else
-                          "chosen PASS with a plan to buy" if left else
-                          "chosen PASS (no record)")
+            row["why"] = pass_why(rec, code)
         else:
             sent = any(e.get("client_order_id") in submitted for e in es
                        if e.get("client_order_id"))
@@ -317,9 +343,24 @@ def one_position(rows: Sequence[dict], cands: set[tuple[date, str]]) -> dict:
 
 # ---- the funnel ----------------------------------------------------------------------
 
-def day_reasons(entries: Iterable[dict]) -> tuple[set[date], set[tuple[date, str]]]:
-    """(days the decision or token cap bound, (day, symbol) skipped)."""
-    capped, skipped = set(), set()
+def skip_kind(e: Mapping) -> str:
+    """Why a `skipped` entry skipped its symbol: the SEC reporting check (#170, no `skip`
+    field) or the event gate (#230), by its gate_scope."""
+    kind = e.get("skip")
+    if kind in (None, ""):
+        return "skipped: SEC reporting check (#170)"
+    if kind == "event_gate":
+        scope = e.get("gate_scope")
+        return ("skipped: event gate, the day's calendar (#230)" if scope == "calendar"
+                else "skipped: event gate, the symbol (#230)" if scope == "symbol"
+                else f"skipped: event gate, {scope or 'no scope'} (#230)")
+    return f"skipped: {kind}"
+
+
+def day_reasons(entries: Iterable[dict]) -> tuple[set[date], dict[tuple[date, str], str]]:
+    """(days the decision or token cap bound, (day, symbol) skipped -> why)."""
+    capped: set[date] = set()
+    skipped: dict[tuple[date, str], str] = {}
     for e in entries:
         status, reason = e.get("status"), str(e.get("reason") or "")
         if status in ("run_day_cap", "run_day_end") and any(c in reason for c in CAP_REASONS):
@@ -329,7 +370,7 @@ def day_reasons(entries: Iterable[dict]) -> tuple[set[date], set[tuple[date, str
         elif status == "skipped" and isinstance(e.get("symbol"), str):
             d = ny_day(e.get("checked_at")) or ny_day(e.get("at"))
             if d:
-                skipped.add((d, e["symbol"].strip().upper()))
+                skipped.setdefault((d, e["symbol"].strip().upper()), skip_kind(e))
     return capped, skipped
 
 
@@ -341,7 +382,9 @@ def report(entries: list[dict], records: Mapping[str, dict], ledger: Ledger,
     capped, skipped = day_reasons(entries)
     decided = {(r["day"], r["symbol"]) for r in rows}
     undecided = cands - decided
-    lost_cands = Counter("skipped" if k in skipped else
+    before_ai = pre_ai(entries, records)
+    lost_cands = Counter("no plan before the AI (#297, not decisions)" if k in before_ai
+                         else skipped[k] if k in skipped else
                          "the decision or token cap bound that day" if k[0] in capped else
                          "not reached (per-cycle limit, ranking, end of window)"
                          for k in undecided)
