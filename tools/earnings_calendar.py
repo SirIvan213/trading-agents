@@ -185,11 +185,14 @@ def parse_av_calendar(reply: object, fetched_at: datetime, start: date, end: dat
     """Validate an Alpha Vantage CSV reply and keep the reports dated in [start, end].
 
     Returns {"ok": True, "source": "alphavantage", "fetched_at", "from", "to", "rows",
-    "columns", "total_rows", "rows_after_end", "sorted_by_date", "names"} with rows {"symbol",
-    "date", "time": None, "confirmed": False} (no report time or confirmed flag is documented,
-    so every date is an estimate), or {"ok": False, "reason"}. `names` maps each listed symbol
-    (in range or not) to its company name from the `name` column, first one kept, cut to 120
-    characters; {} without that column (#169: the news signal matches names).
+    "columns", "total_rows", "rows_after_end", "sorted_by_date", "names", "listed",
+    "last_date"} with rows {"symbol", "date", "time": None, "confirmed": False} (no report
+    time or confirmed flag is documented, so every date is an estimate), or {"ok": False,
+    "reason"}. `names` maps each listed symbol (in range or not) to its company name from the
+    `name` column, first one kept, cut to 120 characters; {} without that column (#169: the
+    news signal matches names). `listed` maps EVERY symbol in the reply (in range or not,
+    upper case) to its sorted distinct report dates, and `last_date` is the latest report date
+    in the reply: the gate judges a whole Alpha Vantage reply by its own shape (#385).
 
     Strict, because a reply that is partly wrong cannot prove a symbol clear. Not ok: a
     body that is not text, is empty or holds a NUL byte; a JSON body (Alpha Vantage's error and
@@ -234,6 +237,7 @@ def parse_av_calendar(reply: object, fetched_at: datetime, start: date, end: dat
     i_sym, i_day = header.index("symbol"), header.index("reportDate")
     i_name = header.index("name") if "name" in header else None
     names: dict[str, str] = {}  # symbol -> company name, for the news signal (#169)
+    listed: dict[str, set[str]] = {}  # symbol -> every report date in the reply (#385)
     rows: list[dict] = []
     total = after = 0
     previous: date | None = None
@@ -265,6 +269,7 @@ def parse_av_calendar(reply: object, fetched_at: datetime, start: date, end: dat
             return {"ok": False, "reason": (
                 f"Alpha Vantage earnings calendar lists {sym[:16]!r} on {day}, before "
                 f"{start}: the data may be stale")}
+        listed.setdefault(sym.upper(), set()).add(day)
         if when > end:
             after += 1
             continue
@@ -279,4 +284,6 @@ def parse_av_calendar(reply: object, fetched_at: datetime, start: date, end: dat
     return {"ok": True, "source": "alphavantage", "fetched_at": fetched_at.isoformat(),
             "from": start.isoformat(), "to": end.isoformat(), "rows": rows,
             "columns": header, "total_rows": total, "rows_after_end": after,
-            "sorted_by_date": sorted_by_date, "names": names}
+            "sorted_by_date": sorted_by_date, "names": names,
+            "listed": {sym: sorted(days) for sym, days in sorted(listed.items())},
+            "last_date": max(max(days) for days in listed.values())}

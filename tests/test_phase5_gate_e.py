@@ -444,7 +444,8 @@ def test_gate_inputs_passes_shared_halts_and_calendar_through():
                          fmp_calendar=sentinel_f)
     assert inputs["halts"] is sentinel_h and inputs["calendar"] is sentinel_c
     assert inputs["fmp_calendar"] is sentinel_f and calls == []
-    assert set(inputs) == {"calendar", "fmp_calendar", "filings", "news", "halts", "listing"}
+    assert set(inputs) == {"calendar", "fmp_calendar", "filings", "news", "halts", "listing",
+                           "previous_calendar"}
 
 
 def test_gate_inputs_reads_the_feed_once_per_call_for_each_symbol_when_not_shared():

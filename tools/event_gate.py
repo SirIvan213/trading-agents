@@ -12,7 +12,10 @@ Earnings (`earnings_status`):
       Plausible means at least MIN_CALENDAR_ROWS reports dated from today to the end of the
       range, on at least MIN_CALENDAR_TRADING_DAYS different trading days: a near-empty
       calendar (FMP's free tier listed 3 reports for a week of earnings season) proves
-      nothing; and
+      nothing. A sorted Alpha Vantage reply with a reference reply (an earlier saved reply,
+      at most REFERENCE_MAX_AGE_DAYS old, that passed these checks) is instead judged by its
+      own shape: start, end, total and carry-over checks (#385, `calendar_problems`), so a
+      quiet holiday week is not mistaken for a cut reply; and
     - SEC (coverage): an 8-K item 2.02 (results of operations) filed in the last
       COVERAGE_DAYS days, proof the company reports quarterly so the calendar's silence
       means something (an empty calendar for a company it does not cover proves nothing).
@@ -49,6 +52,8 @@ the ticket and the journal. Inputs are tool output only, never model text (CLAUD
 Input shapes (each fetched by the caller; a failed fetch is {"ok": False, "reason"}):
   calendar  tools.earnings_calendar.parse_av_calendar(...) (or parse_fmp_calendar) result;
             its "names" (symbol -> company name) also feed the news signal (#169)
+  previous_calendar  reference_calendar(...)'s pick from earlier saved Alpha Vantage replies,
+            or None (#385)
   fmp_calendar  tools.earnings_calendar.parse_fmp_calendar(...) result (secondary)
   filings   {"ok": True, "submissions": <EDGAR submissions dict or None>}
   news      {"ok": True, "news": <Alpaca news reply {"news": [...]}>}
@@ -78,6 +83,17 @@ CALENDAR_HORIZON_DAYS = 7     # callers fetch [today, today + 7 days]: covers th
 # quiet week (late December) may fall below it, which fails closed.
 MIN_CALENDAR_ROWS = 50
 MIN_CALENDAR_TRADING_DAYS = 3
+# Alpha Vantage's whole-reply shape (#385). With a usable reference (a saved Alpha Vantage
+# reply from the last REFERENCE_MAX_AGE_DAYS days that passed these checks itself), a SORTED
+# Alpha Vantage reply is judged by its own shape instead of by how busy the coming week is
+# (the start, end and plausibility checks above). Calibrated on the 9 saved replies of
+# Nov 9 - Dec 24, 2026: last row 87-90 days out, 1,032-2,213 reports, 96.3-100% carry-over
+# from a reply 1-7 days older (tests/fixtures/av_shapes.json; pinned in tests).
+REFERENCE_MAX_AGE_DAYS = 7    # a reference older than this is not used
+AV_MIN_HORIZON_DAYS = 80      # the reply's last row at least this many days after today
+AV_MIN_TOTAL_REPORTS = 800    # distinct (symbol, date) reports in the whole reply
+AV_MIN_CARRY_OVER_PCT = 95    # % of the reference's companies listed from today on that are
+                              # still listed today (on any date: dates move)
 CALENDAR_SOURCES = {"alphavantage": "Alpha Vantage", "fmp": "FMP"}
 FUTURE_SKEW = timedelta(minutes=5)
 NEWS_LOOKBACK_HOURS = 24
@@ -202,53 +218,187 @@ def _row_finding(row: object, symbol: str, today: date, window_day: date, horizo
     return None
 
 
-def _calendar_findings(symbol: str, now: datetime, window_end: datetime, calendar: object,
-                       aliases: frozenset[str]) -> tuple[list[Finding], bool]:
-    """(findings, proven_clear) from the primary earnings calendar."""
-    source = calendar_source(calendar)
+def _usable_reference(reference: object, today: date) -> tuple[dict, date] | None:
+    """(reference, its fetch day) when `reference` can stand as today's reference reply, else
+    None. It must be an ok, sorted Alpha Vantage reply with the whole-reply fields, fetched
+    1 to REFERENCE_MAX_AGE_DAYS days before today, whose own shape passes (last row at least
+    AV_MIN_HORIZON_DAYS after its fetch day, at least AV_MIN_TOTAL_REPORTS reports). That it
+    also passed the carry-over and start checks against ITS reference is reference_calendar's
+    job: callers pass only what reference_calendar returns."""
+    if (not isinstance(reference, dict) or reference.get("ok") is not True
+            or reference.get("source") != "alphavantage"
+            or reference.get("sorted_by_date") is not True):
+        return None
+    fetched = _parse_time(reference.get("fetched_at"))
+    listed = reference.get("listed")
+    if fetched is None or not isinstance(listed, dict):
+        return None
+    day = fetched.astimezone(NY).date()
+    if not 1 <= (today - day).days <= REFERENCE_MAX_AGE_DAYS:
+        return None
+    if _shape_problems(reference, day):
+        return None
+    return reference, day
 
-    def unknown(reason: str) -> tuple[list[Finding], bool]:
-        return [_finding("earnings", source, UNKNOWN, reason)], False
 
+def _listed_dates(calendar: dict) -> dict[str, list[str]] | None:
+    """`listed` normalised: ticker -> sorted distinct ISO dates; None when malformed."""
+    listed = calendar.get("listed")
+    if not isinstance(listed, dict):
+        return None
+    out: dict[str, set[str]] = {}
+    for sym, days in listed.items():
+        if not isinstance(days, list) or not norm_ticker(sym):
+            return None
+        for d in days:
+            try:
+                out.setdefault(norm_ticker(sym), set()).add(date.fromisoformat(str(d)).isoformat())
+            except ValueError:
+                return None
+    return {sym: sorted(days) for sym, days in out.items()}
+
+
+def _shape_problems(calendar: dict, today: date) -> list[str]:
+    """What is wrong with a sorted Alpha Vantage reply's own shape, judged on `today` (its
+    fetch day): it must reach AV_MIN_HORIZON_DAYS past today, have rows after its range, and
+    hold at least AV_MIN_TOTAL_REPORTS distinct reports. [] when whole."""
+    listed = _listed_dates(calendar)
+    last = (date.fromisoformat(max(days[-1] for days in listed.values()))
+            if listed and all(listed.values()) else None)
+    if listed is None or last is None or calendar.get("last_date") != last.isoformat():
+        return ["earnings calendar has no consistent whole-reply listing: cannot judge its "
+                "shape"]
+    problems = []
+    need = today + timedelta(days=AV_MIN_HORIZON_DAYS)
+    after = calendar.get("rows_after_end")
+    if last < need:
+        problems.append(
+            f"END check failed: the reply's last row is {last}, {(last - today).days} days "
+            f"after today {today} (at least {AV_MIN_HORIZON_DAYS} needed, {need} or later: "
+            "Alpha Vantage serves 3 months): the reply may be cut at its end")
+    elif isinstance(after, bool) or not isinstance(after, int) or after <= 0:
+        problems.append(
+            "END check failed: the reply lists no reports after its requested range: it may "
+            "be cut at its end")
+    total = sum(len(days) for days in listed.values())
+    if total < AV_MIN_TOTAL_REPORTS:
+        problems.append(
+            f"VOLUME check failed: the reply lists only {total} reports in all, through {last} "
+            f"(at least {AV_MIN_TOTAL_REPORTS} needed: 3 months of a whole market always "
+            "hold more): the reply may be partial")
+    return problems
+
+
+def _reference_problems(calendar: dict, today: date, earliest: date, reference: dict,
+                        ref_day: date) -> list[str]:
+    """The checks against the reference reply: the START check (every company the reference
+    listed for a date in [today, today's first row) is still listed) and the CARRY-OVER
+    check (at least AV_MIN_CARRY_OVER_PCT % of the companies it listed from today on still
+    are). Symbols match on any date: estimated dates move."""
+    listed = _listed_dates(calendar) or {}
+    ref_listed = _listed_dates(reference) or {}
+    problems = []
+    t, first = today.isoformat(), earliest.isoformat()
+    if earliest > today:
+        gone = sorted(sym for sym, days in ref_listed.items()
+                      if any(t <= d < first for d in days) and sym not in listed)
+        if gone:
+            problems.append(
+                f"START check failed: rows start at {earliest}, after today {today}, and "
+                f"{len(gone)} compan{'y' if len(gone) == 1 else 'ies'} the reference reply of "
+                f"{ref_day} listed for {today}..{earliest - timedelta(days=1)} "
+                f"{'is' if len(gone) == 1 else 'are'} missing from it "
+                f"({', '.join(gone[:3])}{', ...' if len(gone) > 3 else ''}): the reply may be "
+                "cut at its start")
+    ahead = {sym for sym, days in ref_listed.items() if days and days[-1] >= t}
+    kept = len(ahead & set(listed))
+    if not ahead or kept * 100 < AV_MIN_CARRY_OVER_PCT * len(ahead):
+        share = f"{kept * 100 / len(ahead):.1f}%" if ahead else "none"
+        problems.append(
+            f"CARRY-OVER check failed: the reply still lists only {kept} of the {len(ahead)} "
+            f"companies the reference reply of {ref_day} listed from {today} on ({share}, at "
+            f"least {AV_MIN_CARRY_OVER_PCT}% needed): the reply may be partial")
+    return problems
+
+
+def calendar_problems(now: datetime, window_end: datetime, calendar: object,
+                      reference: object = None) -> list[str]:
+    """Why the primary calendar cannot prove ANY symbol clear at `now`, one reason per failed
+    check; [] when it can (then only the symbol's own rows decide). Pure; never raises.
+
+    Always: the calendar loaded, is well formed, fresh (fetched today, at most
+    MAX_CALENDAR_AGE old), and its requested range covers today..need_to (the later of the
+    window's end and ESTIMATE_TRADING_DAYS trading days ahead). Then one of two rule sets:
+      - an Alpha Vantage reply that is sorted by date, with a usable `reference`
+        (reference_calendar's pick, #385): judged by its own shape. START: if its rows start
+        after today, every company the reference listed for those skipped days is still
+        listed. END: its last row is at least AV_MIN_HORIZON_DAYS after today, with rows
+        after the range. VOLUME: at least AV_MIN_TOTAL_REPORTS reports in all, and at least
+        AV_MIN_CARRY_OVER_PCT % of the companies the reference listed from today on are still
+        listed (CARRY-OVER);
+      - otherwise (no usable reference, FMP, an unsorted reply): the rules of #112 and #167,
+        unchanged. Rows start on or before today, reach need_to, and list at least
+        MIN_CALENDAR_ROWS reports on MIN_CALENDAR_TRADING_DAYS trading days in the next
+        CALENDAR_HORIZON_DAYS days. The first failure is returned."""
+    if not _aware(now) or not _aware(window_end):
+        return ["earnings calendar checked without a valid now or window"]
     if not isinstance(calendar, dict) or calendar.get("ok") is not True:
         why = calendar.get("reason") if isinstance(calendar, dict) else None
-        return unknown(f"earnings source unavailable: {why or 'no calendar'}")
+        return [f"earnings source unavailable: {why or 'no calendar'}"]
     fetched = _parse_time(calendar.get("fetched_at"))
     try:
         start = date.fromisoformat(str(calendar.get("from")))
         end = date.fromisoformat(str(calendar.get("to")))
     except ValueError:
-        return unknown("earnings calendar has no valid date range")
+        return ["earnings calendar has no valid date range"]
     rows = calendar.get("rows")
     if fetched is None or not isinstance(rows, list):
-        return unknown("earnings calendar is malformed")
+        return ["earnings calendar is malformed"]
     now_utc, fetched_utc = now.astimezone(UTC), fetched.astimezone(UTC)
     today = now.astimezone(NY).date()
     if fetched_utc > now_utc + FUTURE_SKEW:
-        return unknown("earnings calendar is dated in the future")
+        return ["earnings calendar is dated in the future"]
     if fetched.astimezone(NY).date() != today or now_utc - fetched_utc > MAX_CALENDAR_AGE:
         stamp = f"{fetched.astimezone(NY):%Y-%m-%d %H:%M}"
-        return unknown(f"earnings calendar is stale (fetched {stamp} ET)")
+        return [f"earnings calendar is stale (fetched {stamp} ET)"]
     horizon = _trading_days_after(today, ESTIMATE_TRADING_DAYS)
     need_to = max(window_end.astimezone(NY).date(), horizon)
     if start > today or end < need_to:
-        return unknown(f"earnings calendar covers {start}..{end}, not {today}..{need_to}")
+        return [f"earnings calendar covers {start}..{end}, not {today}..{need_to}"]
     # The requested range is not proof by itself: a reply that is cut short (row cap, a
-    # shorter range served) has no rows near its end. A whole-market calendar always lists
-    # someone reporting on or after the last day we rely on (#112 review).
+    # shorter range served) has no rows near its end (#112 review).
     try:
         dates = [date.fromisoformat(str(r.get("date"))) for r in rows if isinstance(r, dict)]
         earliest, latest = min(dates), max(dates)
     except ValueError:
-        return unknown("earnings calendar has no dated rows")
+        return ["earnings calendar has no dated rows"]
+    av = calendar_source(calendar) == "alphavantage"
+    picked = (_usable_reference(reference, today)
+              if av and calendar.get("sorted_by_date") is True
+              and isinstance(calendar.get("listed"), dict) else None)
+    if picked is not None:
+        ref, ref_day = picked
+        return _shape_problems(calendar, today) + _reference_problems(
+            calendar, today, earliest, ref, ref_day)
+    # No usable reference: the rules of #112 / #167, unchanged. For Alpha Vantage, say why
+    # the shape checks (#385) could not apply.
+    if not av:
+        note = ""
+    elif calendar.get("sorted_by_date") is not True:
+        note = " (the reply is not sorted by date, so its shape cannot be judged)"
+    elif not isinstance(calendar.get("listed"), dict):
+        note = " (the reply has no whole-reply listing, so its shape cannot be judged)"
+    else:
+        note = (f" (no saved Alpha Vantage reply from the last {REFERENCE_MAX_AGE_DAYS} days "
+                "passed the checks, so there is no reference to confirm it)")
     if earliest > today:
         # a reply cut at its START (newest-first truncation, a later range served) could drop
         # today's row; a whole-market calendar lists someone reporting on a trading day
-        return unknown(f"earnings calendar rows start at {earliest}, after today {today}: "
-                       "the reply may be cut short")
+        return [f"earnings calendar rows start at {earliest}, after today {today}: "
+                f"the reply may be cut short{note}"]
     if latest < need_to:
-        return unknown(f"earnings calendar rows stop at {latest}, before {need_to}: "
-                       "the reply may be cut short")
+        return [f"earnings calendar rows stop at {latest}, before {need_to}: "
+                f"the reply may be cut short{note}"]
     # Plausibility (#167): the source answered, but a near-empty answer proves nothing. FMP's
     # free tier listed 3 reports for a week of earnings season, and the gate said CLEAR.
     # Counted over [today, today + CALENDAR_HORIZON_DAYS] whatever range the reply covers (a
@@ -258,22 +408,88 @@ def _calendar_findings(symbol: str, now: datetime, window_end: datetime, calenda
     ahead = {(norm_ticker(r.get("symbol")), str(r.get("date"))) for r in rows
              if isinstance(r, dict) and today.isoformat() <= str(r.get("date")) <= upto.isoformat()}
     if len(ahead) < MIN_CALENDAR_ROWS:
-        return unknown(f"earnings calendar lists only {len(ahead)} reports for {today}..{upto} "
-                       f"(at least {MIN_CALENDAR_ROWS} needed): too sparse to prove a symbol "
-                       "clear")
+        return [f"earnings calendar lists only {len(ahead)} reports for {today}..{upto} "
+                f"(at least {MIN_CALENDAR_ROWS} needed): too sparse to prove a symbol "
+                f"clear{note}"]
     trading = sum(1 for d in {date.fromisoformat(d) for _, d in ahead} if _is_trading_day(d))
     if trading < MIN_CALENDAR_TRADING_DAYS:
-        return unknown(f"earnings calendar lists reports on only {trading} trading day(s) in "
-                       f"{today}..{upto} (at least {MIN_CALENDAR_TRADING_DAYS} needed): too "
-                       "sparse to prove a symbol clear")
+        return [f"earnings calendar lists reports on only {trading} trading day(s) in "
+                f"{today}..{upto} (at least {MIN_CALENDAR_TRADING_DAYS} needed): too "
+                f"sparse to prove a symbol clear{note}"]
+    return []
 
+
+def reference_calendar(today: date, saved: list) -> tuple[dict | None, list[dict]]:
+    """(reference, verdicts): the reference reply for `today`'s Alpha Vantage calendar
+    (#385), chosen from `saved`, parse_av_calendar results of earlier days' saved replies.
+    Pure; never raises.
+
+    Each saved reply is judged in date order as the gate judged it on its own fetch day:
+    calendar_problems(fetched_at, fetched_at, reply, its reference), where its reference is
+    the latest earlier reply that PASSED, 1 to REFERENCE_MAX_AGE_DAYS days older. With none,
+    the #112 / #167 rules apply to it. To pass, it must also be sorted and pass the shape
+    checks (END, VOLUME) itself, so a partial reply never becomes a reference, and a run of
+    identical partial replies cannot vouch for each other. The reference is the latest reply
+    that passed, fetched 1 to REFERENCE_MAX_AGE_DAYS days before `today`; None when there is
+    none (then today's calendar is held to the #112 / #167 rules: fail closed).
+
+    verdicts: one {"day", "passed", "reference_day", "reasons"} per saved reply judged, in
+    date order. Entries that are not ok Alpha Vantage replies, or are fetched on or after
+    `today`, are skipped (with a verdict saying why when they carry a day)."""
+    by_day: dict[date, dict] = {}
+    verdicts: list[dict] = []
+    for cal in saved if isinstance(saved, list) else []:
+        fetched = _parse_time(cal.get("fetched_at")) if isinstance(cal, dict) else None
+        if fetched is None:
+            continue
+        day = fetched.astimezone(NY).date()
+        if day >= today:
+            continue
+        if cal.get("ok") is not True or cal.get("source") != "alphavantage":
+            verdicts.append({"day": day.isoformat(), "passed": False, "reference_day": None,
+                             "reasons": ["not a valid Alpha Vantage reply"]})
+            continue
+        by_day[day] = cal  # one per day: the last one wins
+    passed: list[tuple[date, dict]] = []
+    for day in sorted(by_day):
+        cal = by_day[day]
+        fetched = _parse_time(cal["fetched_at"])
+        ref = next(((d, c) for d, c in reversed(passed)
+                    if 1 <= (day - d).days <= REFERENCE_MAX_AGE_DAYS), None)
+        reasons = calendar_problems(fetched, fetched, cal, ref[1] if ref else None)
+        if not reasons:
+            if cal.get("sorted_by_date") is not True:
+                reasons = ["the reply is not sorted by date, so its shape cannot be judged"]
+            else:
+                reasons = _shape_problems(cal, day)
+        verdicts.append({"day": day.isoformat(), "passed": not reasons,
+                         "reference_day": ref[0].isoformat() if ref else None,
+                         "reasons": reasons})
+        if not reasons:
+            passed.append((day, cal))
+    verdicts.sort(key=lambda v: v["day"])
+    pick = next((c for d, c in reversed(passed)
+                 if 1 <= (today - d).days <= REFERENCE_MAX_AGE_DAYS), None)
+    return pick, verdicts
+
+
+def _calendar_findings(symbol: str, now: datetime, window_end: datetime, calendar: object,
+                       aliases: frozenset[str],
+                       reference: object = None) -> tuple[list[Finding], bool]:
+    """(findings, proven_clear) from the primary earnings calendar."""
+    source = calendar_source(calendar)
+    problems = calendar_problems(now, window_end, calendar, reference)
+    if problems:
+        return [_finding("earnings", source, UNKNOWN, p) for p in problems], False
+    today = now.astimezone(NY).date()
+    horizon = _trading_days_after(today, ESTIMATE_TRADING_DAYS)
     findings: list[Finding] = []
     window_day = window_end.astimezone(NY).date()
-    for row in rows:
+    for row in calendar["rows"]:
         try:
             found = _row_finding(row, symbol, today, window_day, horizon, aliases, source)
         except ValueError:
-            return unknown("earnings calendar is malformed")
+            return [_finding("earnings", source, UNKNOWN, "earnings calendar is malformed")], False
         if found is not None:
             findings.append(found)
     return findings, not findings
@@ -459,18 +675,20 @@ SECONDARY_EARNINGS_SIGNALS: tuple[tuple[str, SecondarySignal], ...] = (
 
 def earnings_status(
     symbol: str, now: datetime, window_end: datetime, *, calendar: object, filings: object,
-    news: object = None, fmp_calendar: object = None,
+    news: object = None, fmp_calendar: object = None, previous_calendar: object = None,
     secondary: tuple[tuple[str, SecondarySignal], ...] = SECONDARY_EARNINGS_SIGNALS,
 ) -> dict:
     """{"status": CLEAR|EVENT|UNKNOWN, "findings": [...], "clear_through", "calendar_source",
-    "last_item_202"}. See the module docstring for the rule. Never raises."""
+    "last_item_202"}. See the module docstring for the rule. `previous_calendar` is the
+    reference Alpha Vantage reply (reference_calendar's pick, #385) or None. Never raises."""
     sym = symbol.strip().upper() if isinstance(symbol, str) else ""
     if not sym or not _aware(now) or not _aware(window_end):
         return {"status": UNKNOWN, "findings": [_finding(
             "earnings", "gate", UNKNOWN, "event gate called without a symbol, now or window")],
             "clear_through": None, "calendar_source": calendar_source(calendar),
             "last_item_202": None}
-    cal, cal_clear = _calendar_findings(sym, now, window_end, calendar, _aliases(sym, filings))
+    cal, cal_clear = _calendar_findings(sym, now, window_end, calendar, _aliases(sym, filings),
+                                        previous_calendar)
     sec, covered, last_202 = _sec_findings(sym, now, filings)
     extra: list[Finding] = []
     sources = {"calendar": calendar, "fmp_calendar": fmp_calendar, "filings": filings,
@@ -631,14 +849,15 @@ def halt_status(symbol: str, now: datetime, news: object, halts: object = None,
 def event_gate(
     symbol: str, now: datetime, window_end: datetime, *, calendar: object, filings: object,
     news: object, halts: object = None, fmp_calendar: object = None,
-    listing: object = None,
+    listing: object = None, previous_calendar: object = None,
     secondary: tuple[tuple[str, SecondarySignal], ...] = SECONDARY_EARNINGS_SIGNALS,
 ) -> dict:
     """The combined gate result risk_check requires: {"status", "symbol", "checked_at",
     "window_end", "earnings", "halt", "findings", "reason"}. EVENT if any EVENT finding,
     CLEAR only when earnings and halt are both CLEAR, else UNKNOWN. Never raises."""
     earn = earnings_status(symbol, now, window_end, calendar=calendar, filings=filings,
-                           news=news, fmp_calendar=fmp_calendar, secondary=secondary)
+                           news=news, fmp_calendar=fmp_calendar,
+                           previous_calendar=previous_calendar, secondary=secondary)
     halt = halt_status(symbol, now, news, halts, listing)
     findings = earn["findings"] + halt["findings"]
     if any(f["status"] == EVENT for f in findings):

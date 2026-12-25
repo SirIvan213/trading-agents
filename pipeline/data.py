@@ -157,6 +157,11 @@ class LiveData:
         (AvCalendarCache). The first live call needs Ivan's approval (CLAUDE.md rule 6)."""
         return self._av_calendar.get(start, end)
 
+    def av_reference_calendar(self, today: date) -> dict | None:
+        """The reference Alpha Vantage reply for `today` (#385), from the replies already
+        saved by AvCalendarCache: read from disk, never fetched."""
+        return self._av_calendar.reference(today)
+
 
 class AlpacaMarketData(LiveData):
     """Backwards-compatible name for LiveData."""

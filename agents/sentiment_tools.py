@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from agents.session_base import SingleSymbolSession, symbol_tool
-from pipeline.events import calendar_input, fmp_calendar_input
+from pipeline.events import calendar_input, fmp_calendar_input, reference_input
 from pipeline.market import NY
 from tools.config import MARKET_CLOSE
 from tools.event_gate import CALENDAR_SOURCES, earnings_status, fmp_calendar_events
@@ -72,6 +72,7 @@ class SentimentSession(SingleSymbolSession):
             status = earnings_status(self.symbol, now, window_end,
                                      calendar=calendar_input(self.data, today),
                                      fmp_calendar=fmp_calendar_input(self.data, today),
+                                     previous_calendar=reference_input(self.data, today),
                                      filings=subs_input,
                                      secondary=(("fmp", fmp_calendar_events),))
         except Exception as exc:  # noqa: BLE001 - context must never break get_news
