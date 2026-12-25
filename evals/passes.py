@@ -51,7 +51,8 @@ evals.bars --journal <copy> --decisions --baseline fetches, after #362). Pre-reg
       same ledger: the agents' own decisions, at their send time, no limits on either side;
         only the choice differs: the agents' (the BUY's plan, or none for a PASS) against
         B0's rule over the same ledger, on the decisions where either side picked a plan.
-Not pre-registered, a separate check (#387): B0's menu at the agents' decision time. For each
+A separate check (#387), pre-registered on #334 (issuecomment-8064011339, 2026-12-25, with
+the ledger classification): B0's menu at the agents' decision time. For each
 PASS in "no plan (tools)", "no plan, before the AI" or "every plan extended (tools)",
 evals.baseline.menu runs on the cached 1-minute bars completed by the decision's time (the
 packet's as_of, debate.as_of in the record; the plan gate's checked_at for a pre-AI PASS),
