@@ -244,7 +244,20 @@ cd ~/trading-agents
 .venv/bin/python -m journal.resolve              # no open blocks
 .venv/bin/python -m pipeline.run_day             # dry run: the day's plan, exit 3, calls nothing
 .venv/bin/python -m pipeline.check_sip           # during market hours: "real time: yes"
+.venv/bin/python -m pipeline.check_av_calendar   # after run_day's first gate check of the day:
+                                                 # "CLEARS the calendar checks" (no request)
 ```
+
+`pipeline.check_av_calendar` (#385) reads the Alpha Vantage replies run_day already saved in
+`journal/cache/` and runs the gate's own calendar checks on them. It makes no request and
+writes nothing. It lists each saved reply of the last 35 days (PASS or FAIL, and against which
+reference), then whether today's saved reply clears the calendar checks, or which check failed
+and why. `--date YYYY-MM-DD` judges an earlier day's saved reply as of its fetch time. Exit 0:
+the reply clears. Exit 4: it does not, or nothing is saved yet. A reply that passes these
+checks only means the calendar can prove a symbol clear: each ticket still checks the symbol's
+own earnings rows, its SEC coverage and halts. The shape checks need an earlier saved reply
+from the last 7 days that passed. Copy the server's `journal/cache/av-earnings-*.json` along
+when moving runners, or the first days are held to the old rules.
 
 ## 7. Units and commands (5 min)
 

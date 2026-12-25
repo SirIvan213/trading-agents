@@ -18,6 +18,10 @@ empty:
 it on disk (journal/cache/, git-ignored). A failed fetch or a reply that does not validate is
 not cached. FMP is tried again on the next use; Alpha Vantage (25 calls a day on a free key)
 only after AV_RETRY_AFTER.
+
+The Alpha Vantage reference (#385): `data.av_reference_calendar(today)` returns the gate's
+`previous_calendar`, the latest earlier saved reply that passed the checks
+(tools.event_gate.reference_calendar), read from the same cache files. It never fetches.
 """
 from __future__ import annotations
 
@@ -42,6 +46,7 @@ from tools.event_gate import (
     NEWS_LOOKBACK_HOURS,
     event_gate,
     previous_session_close,
+    reference_calendar,
     reporting_coverage,
 )
 from tools.halt_feed import parse_halt_feed
@@ -54,6 +59,11 @@ CACHE_DIR = Path(__file__).resolve().parent.parent / "journal" / "cache"
 AV_RETRY_AFTER = timedelta(minutes=15)
 AV_INVALID_RETRY_AFTER = timedelta(minutes=60)
 SECRET_ENV = ("FMP_API_KEY", "ALPHA_VANTAGE_API_KEY")
+# Saved Alpha Vantage replies read to choose the reference (#385): the reference itself is at
+# most tools.event_gate.REFERENCE_MAX_AGE_DAYS old, and each saved reply is judged against its
+# own reference, so the chain reads further back. The oldest reply read has no reference and
+# is held to the #112 / #167 rules, as every reply was before #385.
+AV_REFERENCE_LOOKBACK_DAYS = 35
 
 EventSource = Callable[[str, datetime, datetime], dict]
 
@@ -199,6 +209,8 @@ class AvCalendarCache(_DailyCalendarCache):
                  fetch: Callable[[], object] = fetch_av_earnings_calendar_typed,
                  clock: Callable[[], datetime] | None = None) -> None:
         super().__init__(cache_dir, fetch, clock)
+        self._reference: tuple[date, dict | None] | None = None
+        self._reference_lock = threading.Lock()  # the analysts' threads read it once
 
     def _fetch(self, start: date, end: date) -> object:
         """The CSV text. A fetch that returns (text, content_type) also records the reply's
@@ -212,6 +224,53 @@ class AvCalendarCache(_DailyCalendarCache):
 
     def _valid(self, reply: object, now: datetime, start: date, end: date) -> bool:
         return parse_av_calendar(reply, now, start, end).get("ok") is True
+
+    def reference(self, today: date) -> dict | None:
+        """The reference reply for `today`'s calendar (#385), or None: reference_calendar over
+        the replies saved for the AV_REFERENCE_LOOKBACK_DAYS days before today. Reads files
+        only (never fetches, never writes); kept in memory per day, as earlier days' files do
+        not change."""
+        with self._reference_lock:
+            memo = self._reference
+            if memo is not None and memo[0] == today:
+                return memo[1]
+            pick, _ = reference_calendar(today, saved_av_calendars(self.cache_dir, today))
+            self._reference = (today, pick)
+            return pick
+
+
+def saved_av_path(cache_dir: Path, day: date) -> Path:
+    """Where AvCalendarCache saves `day`'s Alpha Vantage reply."""
+    return Path(cache_dir) / f"{AvCalendarCache.prefix}-{day.isoformat()}.json"
+
+
+def read_saved_av_calendar(path: Path) -> dict:
+    """parse_av_calendar(...) of the reply saved at `path`, for its own fetch time and range,
+    as the gate's input parses it; {"ok": False, "reason"} when it is missing, unreadable or
+    does not parse. Reads only."""
+    try:
+        record = json.loads(Path(path).read_text(encoding="utf-8"))
+        return parse_av_calendar(record["reply"],
+                                 datetime.fromisoformat(str(record["fetched_at"])),
+                                 date.fromisoformat(str(record["from"])),
+                                 date.fromisoformat(str(record["to"])))
+    except FileNotFoundError:
+        return {"ok": False, "reason": "no saved reply"}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        return {"ok": False, "reason": f"saved reply unreadable ({type(exc).__name__})"}
+
+
+def saved_av_calendars(cache_dir: Path, today: date,
+                       days: int = AV_REFERENCE_LOOKBACK_DAYS) -> list[dict]:
+    """read_saved_av_calendar of each Alpha Vantage reply saved in `cache_dir` for the `days`
+    days before `today`, oldest first; those that are missing or do not parse are left out.
+    Reads only."""
+    out = []
+    for back in range(days, 0, -1):
+        parsed = read_saved_av_calendar(saved_av_path(cache_dir, today - timedelta(days=back)))
+        if parsed.get("ok") is True:
+            out.append(parsed)
+    return out
 
 
 def _read_calendar(data: Any, method: str, source: str, today: date,
@@ -245,6 +304,19 @@ def calendar_input(data: Any, today: date) -> dict:
     {"ok": False, "source", "reason"} (no source, a fetch error, a malformed reply)."""
     return _read_calendar(data, "av_earnings_calendar", "alphavantage", today,
                           parse_av_calendar)
+
+
+def reference_input(data: Any, today: date) -> dict | None:
+    """The gate's `previous_calendar` (#385): data.av_reference_calendar(today), or None when
+    the source has none or it fails. None holds today's calendar to the #112 / #167 rules."""
+    fetch = getattr(data, "av_reference_calendar", None)
+    if not callable(fetch):
+        return None
+    try:
+        ref = fetch(today)
+    except Exception:  # noqa: BLE001 - no reference is the fail-closed answer
+        return None
+    return ref if isinstance(ref, dict) else None
 
 
 def fmp_calendar_input(data: Any, today: date) -> dict:
@@ -304,11 +376,12 @@ def reporting_check(data: Any, symbol: str, now: datetime) -> dict:
 
 def gate_inputs(data: Any, symbol: str, now: datetime, *, calendar: dict | None = None,
                 halts: dict | None = None, fmp_calendar: dict | None = None) -> dict:
-    """The six gate inputs for `symbol` at `now`, each {"ok": True, ...} or {"ok": False,
+    """The gate inputs for `symbol` at `now`, each {"ok": True, ...} or {"ok": False,
     "reason"}: calendar (Alpha Vantage), fmp_calendar (FMP, secondary), filings (SEC), news
     (Alpaca, 24 h or back to the previous session's close if earlier), halts (Nasdaq feed)
-    and listing (Alpaca asset, #168). `calendar`, `fmp_calendar` and `halts` may be passed
-    in when shared across symbols (smoke_events)."""
+    and listing (Alpaca asset, #168); and previous_calendar, the reference Alpha Vantage reply
+    or None (#385). `calendar`, `fmp_calendar` and `halts` may be passed in when shared
+    across symbols (smoke_events)."""
     today = now.astimezone(NY).date()
     filings = filings_input(data, symbol)
     try:
@@ -325,6 +398,7 @@ def gate_inputs(data: Any, symbol: str, now: datetime, *, calendar: dict | None 
         "filings": filings, "news": news,
         "halts": halts if halts is not None else halts_input(data),
         "listing": listing_input(data, symbol),
+        "previous_calendar": reference_input(data, today),
     }
 
 
