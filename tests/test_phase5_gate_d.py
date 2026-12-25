@@ -45,6 +45,7 @@ from tests.order_helpers import (
     news_item,
     news_ok,
     plan,
+    precheck_clear,
     quotes_at,
     raw_lines,
     sealed_ledger,
@@ -737,15 +738,20 @@ class RestampedScenario(ScenarioData):
 
 def run_scenario(monkeypatch, tmp_path, name, *, trader_confidence=0.8, answers=None,
                  bypass_prescreen=False, stub_analysts=True, before_analysts=None,
-                 approver=None):
+                 approver=None, bypass_event_precheck=False):
     """run_decision on a saved scenario with every model faked to BUY plan-1. The analysts are
     one stub that records the scenario's real plan; the debaters and the Trader are scripted.
-    `bypass_prescreen` turns off run_decision's free SEC reporting check (#170), to prove the
-    event gate still refuses on its own (defence in depth). `stub_analysts=False` leaves
+    `bypass_prescreen` turns off run_decision's free checks before the analysts, the SEC
+    reporting check (#170) and the event gate's pre-check (#230, stubbed to CLEAR), to prove the
+    gate at the ticket still refuses on its own (defence in depth). `bypass_event_precheck`
+    stubs only the event pre-check, keeping the real SEC check. `stub_analysts=False` leaves
     decide.run_analysts as the caller set it (a test's own guard)."""
     if bypass_prescreen:
         monkeypatch.setattr(decide, "reporting_check",
                             lambda data, sym, now: {"covered": True, "reason": None})
+        precheck_clear(monkeypatch)
+    elif bypass_event_precheck:
+        precheck_clear(monkeypatch)
     scenario = load_scenario(name)
     base = ScenarioData(scenario)
     as_of, symbol = base.as_of(), base.symbol
@@ -838,7 +844,9 @@ def test_blocked_clean_buy_turns_into_a_refusal_when_the_calendar_fetch_fails(mo
     monkeypatch.setattr(ScenarioData, "av_earnings_calendar",
                         lambda self, s, e: (_ for _ in ()).throw(
                             RuntimeError("HTTP 503 from /query")))
-    result, journal, asked, _ = run_scenario(monkeypatch, tmp_path, "clean-buy")
+    # the pre-check off: the gate at the ticket refuses on its own (#230 skips it earlier)
+    result, journal, asked, _ = run_scenario(monkeypatch, tmp_path, "clean-buy",
+                                             bypass_event_precheck=True)
     assert scenario.symbol == "BRKO"
     assert result.proposal.ok is False and result.proposal.gate["status"] == "UNKNOWN"
     assert ("event gate UNKNOWN: UNKNOWN (alphavantage): earnings source unavailable: "
@@ -864,7 +872,8 @@ def test_blocked_clean_buy_with_a_halt_headline_added_is_refused(monkeypatch, tm
         return {**out, "news": [*out["news"], halt]}
 
     monkeypatch.setattr(ScenarioData, "news", with_halt)
-    result, *_ = run_scenario(monkeypatch, tmp_path, "clean-buy")
+    # the pre-check off: the gate at the ticket refuses on its own (#230 skips it earlier)
+    result, *_ = run_scenario(monkeypatch, tmp_path, "clean-buy", bypass_event_precheck=True)
     assert result.proposal.ok is False
     assert ("EVENT (news): trading halt today: 'Trading halted in BRKO pending news'"
             in result.proposal.reason)

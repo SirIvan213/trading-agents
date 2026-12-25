@@ -26,7 +26,7 @@ from journal.log import APPROVED, Journal
 from pipeline.decide import run_decision
 from tests.debate_helpers import bear_json, bull_json, reply
 from tests.fakes import NOON, FakeAllData, report_json, response, text, tool_use
-from tests.order_helpers import QuotingData, StepClock, raw_lines
+from tests.order_helpers import QuotingData, StepClock, precheck_clear, raw_lines
 from tests.test_orchestrator import clean_env, loopback_only  # noqa: F401  (autouse fixtures)
 from tools.config import CONFIG_DIR, load_limits
 
@@ -491,6 +491,7 @@ def test_default_analyst_timeout_is_half_the_plan_age(tmp_path, monkeypatch):
         return await real(*a, **k)
 
     monkeypatch.setattr(decide, "run_analysts", spy)
+    precheck_clear(monkeypatch)  # #230: FakeAllData's news holds a halt, which skips earlier
     run_decision(SYMBOL, data=FakeAllData(), clients=Router(scripts()),
                  journal=Journal(tmp_path / "j.jsonl"),
                  clock=StepClock(NOON, NOON, NOON + timedelta(seconds=20)), ask=lambda _: "no",

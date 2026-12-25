@@ -22,6 +22,12 @@ only after AV_RETRY_AFTER.
 The Alpha Vantage reference (#385): `data.av_reference_calendar(today)` returns the gate's
 `previous_calendar`, the latest earlier saved reply that passed the checks
 (tools.event_gate.reference_calendar), read from the same cache files. It never fetches.
+
+Before the analysts (#230): `calendar_verdict(data, now, window_end)` says whether today's
+calendar can prove any symbol clear (run_day reads it at every scan, so a reply is saved on
+every trading day and the reference never ages out), and `event_precheck(...)` runs the gate
+for one candidate, through the same caches, without FMP. Neither replaces the gate at the
+ticket or at the approval re-check.
 """
 from __future__ import annotations
 
@@ -43,7 +49,12 @@ from tools.earnings_calendar import (
 )
 from tools.event_gate import (
     CALENDAR_HORIZON_DAYS,
+    CLEAR,
+    EVENT,
     NEWS_LOOKBACK_HOURS,
+    UNKNOWN,
+    calendar_problems,
+    calendar_source,
     event_gate,
     previous_session_close,
     reference_calendar,
@@ -374,14 +385,19 @@ def reporting_check(data: Any, symbol: str, now: datetime) -> dict:
     return out
 
 
+_UNSET: Any = object()
+
+
 def gate_inputs(data: Any, symbol: str, now: datetime, *, calendar: dict | None = None,
-                halts: dict | None = None, fmp_calendar: dict | None = None) -> dict:
+                halts: dict | None = None, fmp_calendar: dict | None = None,
+                previous_calendar: Any = _UNSET) -> dict:
     """The gate inputs for `symbol` at `now`, each {"ok": True, ...} or {"ok": False,
     "reason"}: calendar (Alpha Vantage), fmp_calendar (FMP, secondary), filings (SEC), news
     (Alpaca, 24 h or back to the previous session's close if earlier), halts (Nasdaq feed)
     and listing (Alpaca asset, #168); and previous_calendar, the reference Alpha Vantage reply
-    or None (#385). `calendar`, `fmp_calendar` and `halts` may be passed in when shared
-    across symbols (smoke_events)."""
+    or None (#385). `calendar`, `fmp_calendar`, `halts` and `previous_calendar` may be passed
+    in when already read (smoke_events shares them across symbols; event_precheck judged the
+    calendar with them)."""
     today = now.astimezone(NY).date()
     filings = filings_input(data, symbol)
     try:
@@ -398,8 +414,93 @@ def gate_inputs(data: Any, symbol: str, now: datetime, *, calendar: dict | None 
         "filings": filings, "news": news,
         "halts": halts if halts is not None else halts_input(data),
         "listing": listing_input(data, symbol),
-        "previous_calendar": reference_input(data, today),
+        "previous_calendar": (reference_input(data, today) if previous_calendar is _UNSET
+                              else previous_calendar),
     }
+
+
+# The pre-check's FMP input (#230): FMP is block-only (it can add an EVENT, never clear one),
+# and it is read at the ticket as before, so the pre-check never makes an FMP request.
+FMP_NOT_READ = {"ok": False, "source": "fmp",
+                "reason": "not read before the analysts (FMP is read at the ticket)"}
+
+
+def _calendar_day(cal: object) -> str | None:
+    """The New York day a parsed calendar was fetched, or None."""
+    try:
+        return datetime.fromisoformat(str(cal["fetched_at"])).astimezone(NY).date().isoformat()  # type: ignore[index]
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def calendar_verdict(data: Any, now: datetime, window_end: datetime) -> dict:
+    """Can today's primary calendar (Alpha Vantage) prove ANY symbol clear at `now`?
+    {"clear": bool, "problems": [...], "fetched_at", "reference_day", "calendar",
+    "reference"}: tools.event_gate.calendar_problems over data.av_earnings_calendar and
+    data.av_reference_calendar (#385). Not clear means no symbol's gate can say CLEAR, so no
+    entry can be sent while it holds.
+
+    Reads the day's cache: it fetches only when no valid reply is saved for today (and not
+    within the cache's retry wait), and run_day's metered fetch counts that request toward
+    the Alpha Vantage cap before it is made (CLAUDE.md rule 6). Never raises: a failure is
+    not clear, with its reason."""
+    try:
+        today = now.astimezone(NY).date()
+        calendar = calendar_input(data, today)
+        reference = reference_input(data, today)
+        problems = calendar_problems(now, window_end, calendar, reference)
+    except Exception as exc:  # noqa: BLE001 - a check that fails is not clear (fail closed)
+        return {"clear": False, "problems": [f"calendar check failed ({type(exc).__name__})"],
+                "fetched_at": None, "reference_day": None, "calendar": None,
+                "reference": None}
+    return {"clear": not problems, "problems": problems,
+            "fetched_at": calendar.get("fetched_at") if calendar.get("ok") is True else None,
+            "reference_day": _calendar_day(reference) if isinstance(reference, dict) else None,
+            "calendar": calendar, "reference": reference}
+
+
+def event_precheck(data: Any, symbol: str, now: datetime, window_end: datetime) -> dict:
+    """The event gate before the analysts (#230): {"status", "scope", "reason", "findings",
+    "checked_at", "window_end"}. Only CLEAR lets the decision go on. Never raises.
+
+    scope "calendar": today's calendar cannot prove any symbol clear (calendar_verdict), so
+    the status is UNKNOWN and no other source is read. scope "symbol": the gate itself
+    (tools.event_gate.event_gate) on the same calendar and reference, with every input read
+    as at the ticket except FMP (FMP_NOT_READ: block-only, read at the ticket, so the
+    pre-check makes no FMP request). scope "error": the pre-check failed, which is UNKNOWN.
+
+    A pre-check never replaces the gate at the ticket and at the approval re-check, which
+    read every source again: a CLEAR here proves nothing later."""
+    try:
+        at = now.astimezone(NY).isoformat()
+        end = window_end.astimezone(NY).isoformat()
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return {"status": UNKNOWN, "scope": "error", "findings": [], "checked_at": None,
+                "window_end": None,
+                "reason": "UNKNOWN (gate): pre-check called without a valid time"}
+    verdict = calendar_verdict(data, now, window_end)
+    if not verdict["clear"]:
+        source = calendar_source(verdict["calendar"])
+        findings = [{"check": "earnings", "source": source, "status": UNKNOWN, "reason": p}
+                    for p in verdict["problems"]]
+        return {"status": UNKNOWN, "scope": "calendar", "findings": findings,
+                "checked_at": at, "window_end": end,
+                "reason": "; ".join(f"UNKNOWN ({source}): {p}" for p in verdict["problems"])}
+    try:
+        gate = event_gate(symbol, now, window_end, **gate_inputs(
+            data, symbol, now, calendar=verdict["calendar"], fmp_calendar=dict(FMP_NOT_READ),
+            previous_calendar=verdict["reference"]))
+        if not isinstance(gate, dict):
+            raise TypeError("the event gate returned no result")
+        status = gate.get("status") if gate.get("status") in (CLEAR, EVENT, UNKNOWN) \
+            else UNKNOWN
+        return {"status": status, "scope": "symbol",
+                "findings": list(gate.get("findings") or []), "checked_at": at,
+                "window_end": end, "reason": str(gate.get("reason") or "")}
+    except Exception as exc:  # noqa: BLE001 - a pre-check that errors is a skip, not a pass
+        return {"status": UNKNOWN, "scope": "error", "findings": [], "checked_at": at,
+                "window_end": end,
+                "reason": f"UNKNOWN (gate): pre-check failed ({type(exc).__name__})"}
 
 
 def events_from(data: Any) -> EventSource:

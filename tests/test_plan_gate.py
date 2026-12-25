@@ -29,7 +29,7 @@ from pipeline.ledger import PlanLedger
 from pipeline.plan_gate import NO_PLANS, PLANS, UNCHECKED, check_plans, setup_menu
 from tests.debate_helpers import make_packet
 from tests.fakes import FakeAllData, FakeClient
-from tests.order_helpers import StepClock
+from tests.order_helpers import QuietGateData, StepClock
 from tests.test_orchestrator import clean_env, loopback_only  # noqa: F401  (autouse)
 from tests.test_phase4b_proofs import (  # noqa: F401 - autouse fixtures
     LIMITS,
@@ -316,8 +316,9 @@ def run_no_plans(tmp_path, raw, minute, **kw):
     router = Router({})  # any model call raises "unexpected API call"
     journal = Journal(tmp_path / "j.jsonl")
     counted = []
+    # QuietGateData: the event gate's pre-check (#230) reads CLEAR, so the plan gate decides
     result = decide.run_decision(
-        SYMBOL, data=ShapeData(raw), clients=router, journal=journal,
+        SYMBOL, data=QuietGateData(ShapeData(raw)), clients=router, journal=journal,
         clock=StepClock(at(minute)), ask=lambda _: "yes", rounds=1, timeout_s=10,
         before_analysts=lambda: counted.append(1), **kw)
     return result, router, journal, counted

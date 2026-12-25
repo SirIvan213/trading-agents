@@ -244,7 +244,7 @@ cd ~/trading-agents
 .venv/bin/python -m journal.resolve              # no open blocks
 .venv/bin/python -m pipeline.run_day             # dry run: the day's plan, exit 3, calls nothing
 .venv/bin/python -m pipeline.check_sip           # during market hours: "real time: yes"
-.venv/bin/python -m pipeline.check_av_calendar   # after run_day's first gate check of the day:
+.venv/bin/python -m pipeline.check_av_calendar   # after run_day's 09:40 scan of the day:
                                                  # "CLEARS the calendar checks" (no request)
 ```
 
@@ -258,6 +258,14 @@ checks only means the calendar can prove a symbol clear: each ticket still check
 own earnings rows, its SEC coverage and halts. The shape checks need an earlier saved reply
 from the last 7 days that passed. Copy the server's `journal/cache/av-earnings-*.json` along
 when moving runners, or the first days are held to the old rules.
+
+run_day reads the day's Alpha Vantage calendar right after the 09:40 scan (#230), even with no
+candidate, so a reply is saved on every trading day and the 7-day reference never runs out on
+a quiet stretch. That read counts toward the Alpha Vantage cap of 5 like any other; once a
+valid reply is saved, the rest of the day reuses it. If the calendar cannot prove any symbol
+clear, run_day alerts once ("the earnings calendar cannot prove any symbol clear: ..."), and
+every candidate that day is skipped by the event gate before any billed call: journaled as
+`skipped`, not a decision. Run `pipeline.check_av_calendar` to see which check failed.
 
 ## 7. Units and commands (5 min)
 

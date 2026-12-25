@@ -535,7 +535,9 @@ def test_blocked_clean_buy_whose_only_problem_is_a_ludp_pause_in_the_nasdaq_feed
         return fresh_halt_feed(now - timedelta(seconds=25), [item])
 
     monkeypatch.setattr(ScenarioData, "halt_feed", with_pause)
-    result, journal, asked, client = run_scenario(monkeypatch, tmp_path, "clean-buy")
+    # the event pre-check off: the gate at the ticket refuses on its own (#230 skips it earlier)
+    result, journal, asked, client = run_scenario(monkeypatch, tmp_path, "clean-buy",
+                                                  bypass_event_precheck=True)
     assert result.trader.decision.action == "BUY"  # the Trader did say BUY
     p = result.proposal
     assert p.ok is False and p.stage == "risk"
@@ -565,7 +567,8 @@ def test_blocked_clean_buy_is_refused_unknown_when_the_halt_feed_fetch_fails(
         raise RuntimeError("HTTP 503 from /rss.aspx")
 
     monkeypatch.setattr(ScenarioData, "halt_feed", boom)
-    result, journal, asked, _ = run_scenario(monkeypatch, tmp_path, "clean-buy")
+    result, journal, asked, _ = run_scenario(monkeypatch, tmp_path, "clean-buy",
+                                             bypass_event_precheck=True)
     p = result.proposal
     assert p.ok is False and p.gate["status"] == "UNKNOWN"
     assert ("event gate UNKNOWN: UNKNOWN (nasdaq): Nasdaq halt feed unavailable: "
@@ -581,7 +584,7 @@ def test_blocked_clean_buy_is_refused_when_the_feed_is_cut_short(monkeypatch, tm
         return {"fetched_at": (now - timedelta(seconds=5)).isoformat(), "body": body}
 
     monkeypatch.setattr(ScenarioData, "halt_feed", cut)
-    result, *_ = run_scenario(monkeypatch, tmp_path, "clean-buy")
+    result, *_ = run_scenario(monkeypatch, tmp_path, "clean-buy", bypass_event_precheck=True)
     assert result.proposal.ok is False
     assert "event gate UNKNOWN:" in result.proposal.reason and "cut short" in result.proposal.reason
 
@@ -594,7 +597,7 @@ def test_blocked_clean_buy_refused_when_the_feed_went_stale_before_the_recheck(
         return fresh_halt_feed(self.as_of() - timedelta(minutes=4))
 
     monkeypatch.setattr(ScenarioData, "halt_feed", old)
-    result, *_ = run_scenario(monkeypatch, tmp_path, "clean-buy")
+    result, *_ = run_scenario(monkeypatch, tmp_path, "clean-buy", bypass_event_precheck=True)
     assert result.proposal.ok is False
     assert "Nasdaq halt feed is stale" in result.proposal.reason
 
@@ -607,7 +610,8 @@ def test_the_nasdaq_halt_is_independent_of_trader_confidence(monkeypatch, tmp_pa
     for conf in (0.01, 0.99):
         sub = tmp_path / str(conf)
         sub.mkdir()
-        result, *_ = run_scenario(monkeypatch, sub, "clean-buy", trader_confidence=conf)
+        result, *_ = run_scenario(monkeypatch, sub, "clean-buy", trader_confidence=conf,
+                                  bypass_event_precheck=True)
         assert result.proposal.ok is False
         assert "Nasdaq trade halt today: T1" in result.proposal.reason
 

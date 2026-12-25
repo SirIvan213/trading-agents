@@ -36,6 +36,7 @@ from tests.order_helpers import (
     fresh_quote,
     gate_for_order,
     plan,
+    precheck_clear,
     quotes_at,
     raw_lines,
     sealed_ledger,
@@ -873,7 +874,8 @@ def test_run_decision_reads_the_quote_from_data_for_propose_and_again_for_approv
     assert "live ask 103.1" in result.ticket
 
 
-def test_run_decision_without_a_quote_in_the_snapshots_gets_no_order(tmp_path):
+def test_run_decision_without_a_quote_in_the_snapshots_gets_no_order(tmp_path, monkeypatch):
+    precheck_clear(monkeypatch)  # #230: FakeAllData's news holds a halt, which skips earlier
     result, journal = go(tmp_path, FakeAllData())  # the fixture has no ABCD snapshot
     assert result.proposal.ok is False and result.proposal.stage == "size"
     assert result.proposal.reason == "no live quote"

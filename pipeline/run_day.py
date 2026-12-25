@@ -27,7 +27,12 @@ The day (New York time, the NYSE calendar in tools/market_calendar.py):
      the day's summary (#296);
   4. the scan at scan_time (09:40 by default, #131: trades and quotes are fresh by then, so
      the 120 s staleness rule applies unchanged), over the configured universe, with the
-     listing (#168) and quarterly-reporting (#170) checks;
+     listing (#168) and quarterly-reporting (#170) checks. Then the day's Alpha Vantage
+     calendar is read (#230, check_calendar), even with no candidate, so a reply is saved on
+     every trading day and the #385 reference never ages out. It goes through the day's
+     cache (no request once a valid reply is saved; each request counted toward the cap of
+     5) and, until it clears, read again after each cycle's scan, so a failed morning read
+     is retried within the cap. A calendar that cannot prove any symbol clear alerts once;
   5. a decision cycle every cycle_minutes from the day's entry start until its entry_end
      (an early close moves entry_end, tools.market_calendar.day_times): a fresh scan, then at
      most candidates_per_cycle decisions, one at a time, one per symbol per day;
@@ -46,11 +51,14 @@ The day (New York time, the NYSE calendar in tools/market_calendar.py):
      minutes before the close alerts; then a final pass, and exiting with anything still
      open alerts. It journals `run_day_end` with the day's counts.
 A decision counts when it starts (run_decision's before_analysts hook, after the free SEC
-check and the free plan gate). A symbol the plan gate passes on (#297: plan_exit refused every
-setup, so no model is called) is journaled as a PASS with pre_ai true, is not counted, and,
-like a #170 skip, is not checked again that day. Each ticket is asked in the watched terminal
-until the moment the decision was counted + max_plan_age_s (never after the plan's expiry);
-no answer by then is declined.
+check, the event gate's pre-check (#230) and the free plan gate). A symbol the event gate does
+not clear (EVENT or UNKNOWN: no order could be sent, so on a day the calendar cannot prove any
+symbol clear, every candidate) is journaled as `skipped` with skip "event_gate", is not
+counted, and, like a #170 skip, is not checked again that day. A symbol the plan gate passes
+on (#297: plan_exit refused every setup, so no model is called) is journaled as a PASS with
+pre_ai true, is not counted, and, like a #170 skip, is not checked again that day. Each
+ticket is asked in the watched terminal until the moment the decision was counted +
+max_plan_age_s (never after the plan's expiry); no answer by then is declined.
 With limits.approval_mode "auto_paper" (#285; paper true, never with a live flag, else
 REFUSED) run_day answers the tickets itself: each is still printed and journaled, and every
 check after the answer is unchanged (pipeline.order_flow.AutoPaperApprover).
@@ -127,8 +135,8 @@ from pipeline.budget import (
     RunDayConfigError,
     load_run_day_config,
 )
-from pipeline.decide import SymbolSkipped, run_decision
-from pipeline.events import listing_input, reporting_check
+from pipeline.decide import EVENT_GATE_SKIP, SymbolSkipped, run_decision
+from pipeline.events import calendar_verdict, listing_input, reporting_check
 from pipeline.filelock import LockTimeout, exclusive_file_lock
 from pipeline.flatten import flat_by_reached, still_open
 from pipeline.market import NY, run_scan
@@ -150,6 +158,7 @@ from pipeline.order_flow import (
     HUMAN_APPROVER,
     AutoPaperApprover,
     auto_paper_refusal,
+    gate_window_end,
     limit_price,
     wall_clock,
 )
@@ -198,6 +207,9 @@ START_WITHIN_S = 10 * 60  # starting the day: the journal and the start-of-day b
 # looks up each symbol's listing and SEC filings; 10 s timeouts)
 SCAN_BASE_S = 5 * 60
 SCAN_PER_SYMBOL_S = 5
+# reading the day's earnings calendar after a scan (#230): at most one Alpha Vantage request
+# (10 s timeouts), and none once a valid reply is saved for the day
+CALENDAR_WITHIN_S = 5 * 60
 # beyond max_plan_age_s: the debate's and the Trader's calls are not capped by the plan age
 DECISION_MARGIN_S = 30 * 60
 # one round of watching until flat: its broker reads, a pass of its own that may wait for the
@@ -246,8 +258,12 @@ class Day:
     pulse_s: float | None = None  # the background heartbeat's period (None: HEARTBEAT_S)
     listings: dict[str, dict] = field(default_factory=dict)
     reporting: dict[str, dict] = field(default_factory=dict)
-    # SymbolSkipped (#170) or passed by the plan gate (#297) today: not retried, not counted
+    # SymbolSkipped (#170, #230) or passed by the plan gate (#297) today: not retried, not
+    # counted
     skipped: set[str] = field(default_factory=set)
+    # #230: whether today's earnings calendar could prove any symbol clear at the last scan
+    # (None: not read yet in this run); a change is journaled, a hold alerted
+    calendar_clear: bool | None = None
     reconciler: Any | None = None  # with a broker: pipeline.reconcile.Reconciler (#155)
     # the reconciler's own client (verified every pass), so a decision's verify never blinds
     # it; None: it shares `broker` (tests)
@@ -483,6 +499,43 @@ def scan_universe(day: Day, limits: Any) -> dict:
     return out
 
 
+def check_calendar(day: Day, limits: Any) -> dict:
+    """#230: read today's Alpha Vantage calendar after a scan, even with no candidates, so a
+    reply is saved on every trading day and the #385 reference (at most 7 days old) never
+    ages out on a quiet stretch. pipeline.events.calendar_verdict: the day's cache fetches
+    only when no valid reply is saved for today (and not within its retry wait), and the
+    metered fetch counts that request toward the Alpha Vantage cap of 5 first.
+
+    Journals `run_day_calendar` the first time in a run and whenever the verdict changes. A
+    calendar that cannot prove any symbol clear alerts (no entry can be sent while it holds;
+    each candidate is skipped by the event gate before any billed call); clearing again is a
+    line. Never raises."""
+    day.beat("calendar", within_s=CALENDAR_WITHIN_S)
+    try:
+        now = day.clock()
+        verdict = calendar_verdict(day.data, now, gate_window_end(now, limits))
+    except Exception as exc:  # noqa: BLE001 - a check that fails is not clear (fail closed)
+        verdict = {"clear": False, "problems": [f"calendar check failed ({type(exc).__name__})"],
+                   "fetched_at": None, "reference_day": None}
+    clear = verdict["clear"] is True
+    if clear == day.calendar_clear:
+        return verdict
+    first = day.calendar_clear is None
+    day.calendar_clear = clear
+    problems = [str(p)[:300] for p in verdict["problems"]][:5]
+    day.note("run_day_calendar", clear=clear, problems=problems,
+             fetched_at=verdict["fetched_at"], reference_day=verdict["reference_day"])
+    if not clear:
+        day.alert("the earnings calendar cannot prove any symbol clear: "
+                  + "; ".join(problems) + ". No entry can be sent while it holds: each "
+                  "candidate is skipped by the event gate before any billed call (not a "
+                  "decision). Check: python -m pipeline.check_av_calendar")
+    elif not first:
+        day.write("the earnings calendar can prove symbols clear again: candidates go to the "
+                  "event gate as usual")
+    return verdict
+
+
 def _stop_reason(budget: DailyBudget) -> str | None:
     """Why no further decision may start, or None."""
     try:
@@ -541,9 +594,10 @@ def decide_one(day: Day, symbol: str, limits: Any) -> str | None:
                               clock=day.clock, ask=ask,
                               broker=GuardedBroker(day) if day.broker is not None else None,
                               before_analysts=count_it, approver=approver)
-    except SymbolSkipped as exc:  # #170: not a decision, nothing counted, not retried today
-        day.skipped.add(symbol)
-        day.write(f"{symbol} skipped: {exc.reason}")
+    except SymbolSkipped as exc:  # #170, #230: not a decision, nothing counted, not retried
+        day.skipped.add(symbol)    # today
+        by = " by the event gate" if getattr(exc, "kind", None) == EVENT_GATE_SKIP else ""
+        day.write(f"{symbol} skipped{by} before any billed call (not a decision): {exc.reason}")
         return None
     except AlreadyDecided:
         return None
@@ -1325,6 +1379,7 @@ def _the_day(day: Day, limits: Any, now: datetime, today: date, budget: DailyBud
     if day.clock() < end_at:
         day.beat("scan", within_s=scan_within_s(day))
         scan_universe(day, limits)  # #131: 09:40, trades and quotes fresh
+        check_calendar(day, limits)  # #230: every trading day, even with no candidate
     cycle = at(entry_start)
     step = timedelta(minutes=day.config.cycle_minutes)
     while cycle < end_at:
@@ -1344,6 +1399,8 @@ def _the_day(day: Day, limits: Any, now: datetime, today: date, budget: DailyBud
         picked = [c["symbol"] for c in scan_universe(day, limits)["candidates"]
                   if c["symbol"] not in day.skipped
                   and not budget.decided(c["symbol"])][:day.config.candidates_per_cycle]
+        if day.calendar_clear is not True:  # #230: a failed morning read is tried again
+            check_calendar(day, limits)     # (capped); a saved reply that clears stays clear
         for sym in picked:
             if day.clock() >= end_at:
                 break
