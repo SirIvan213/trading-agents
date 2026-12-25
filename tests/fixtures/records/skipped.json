@@ -12,6 +12,8 @@
   "analysts": {},
   "packet_ok": null,
   "exit_plans": [],
+  "plan_attempts": [],
+  "plan_gate": null,
   "debate": null,
   "trader": null,
   "proposal": null,

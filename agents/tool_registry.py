@@ -12,7 +12,13 @@ from datetime import datetime
 from decimal import ROUND_FLOOR, Decimal
 from typing import Any
 
-from agents.schemas import ExitPlanRecord, PlanContext, PlanLabels
+from agents.schemas import (
+    PLAN_ATTEMPT_REASON_MAX,
+    ExitPlanRecord,
+    PlanAttempt,
+    PlanContext,
+    PlanLabels,
+)
 from pipeline.data import MarketData, session_window
 from pipeline.events import listing_input
 from pipeline.ledger import PlanLedger
@@ -130,9 +136,18 @@ class ToolSession:
     # produces it. None outside a pipeline run (tests, the technical smoke script).
     ledger: PlanLedger | None = None
     scan_calls: int = 0  # scans run this session (#43), at most MAX_SCAN_CALLS
+    # #386: one entry per plan_exit call, refused or not, written here from the executor's own
+    # result (never from model text). Context only: no order path reads it.
+    plan_attempts: list[PlanAttempt] = field(default_factory=list)
 
     def execute(self, name: str, tool_input: Any) -> tuple[dict, bool]:
         """Run a tool; return (result, is_error). Never raises."""
+        result, is_error = self._execute(name, tool_input)
+        if name == "plan_exit":
+            _note_attempt(self, tool_input, result, is_error)
+        return result, is_error
+
+    def _execute(self, name: str, tool_input: Any) -> tuple[dict, bool]:
         try:
             handler = _HANDLERS.get(name)
             if handler is None:
@@ -278,6 +293,51 @@ def _labels(s: ToolSession, result: dict, structure_level: str | None) -> dict:
         structure_level=structure_level,
         limits=s.limits,
     )
+
+
+def _attempt_structure(s: ToolSession, setup: str | None, inp: dict) -> str | None:
+    """The price_levels name a plan_exit call used as its stop structure, resolved by code:
+    "or_low" for orb, the first level with the given price for a level setup, else None."""
+    if setup == "orb":
+        return "or_low"
+    raw = inp.get("level")
+    if setup != "level" or s.summary is None or not isinstance(raw, str):
+        return None
+    try:
+        price = Decimal(raw.strip())
+    except ArithmeticError:
+        return None
+    if not price.is_finite():
+        return None
+    return _level_name(s.summary.get("price_levels") or {}, price)
+
+
+def _note_attempt(s: ToolSession, inp: Any, result: Any, is_error: bool) -> None:
+    """Append this plan_exit call to s.plan_attempts (#386). Never raises: a call that
+    cannot be described is not recorded, and the tool result is unchanged either way.
+
+    Every stored string is constructed by code: setup and reward_multiple only when they are
+    one of the fixed menu values, the structure as a price_levels name, and the reason as the
+    refusal text this module or tools.exit_plan built (exception text never reaches it)."""
+    try:
+        inp = inp if isinstance(inp, dict) else {}
+        out = result if isinstance(result, dict) else {}
+        setup = inp.get("setup") if inp.get("setup") in ("orb", "level") else None
+        multiple = inp.get("reward_multiple")
+        ok = not is_error and out.get("ok") is True
+        text = out.get("error") if is_error else out.get("reason")
+        reason = None if ok or not text else str(text)
+        s.plan_attempts.append(PlanAttempt(
+            setup=setup,
+            structure_level=_attempt_structure(s, setup, inp),
+            reward_multiple=multiple if multiple in REWARD_MULTIPLES else None,
+            ok=ok,
+            error=bool(is_error),
+            reason=None if reason is None else reason[:PLAN_ATTEMPT_REASON_MAX],
+            plan_id=out.get("plan_id") if ok and isinstance(out.get("plan_id"), str) else None,
+        ))
+    except Exception:  # noqa: BLE001 - recording an attempt never changes the tool call
+        pass
 
 
 def _plan_exit(s: ToolSession, inp: dict) -> tuple[dict, bool]:

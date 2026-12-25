@@ -250,6 +250,31 @@ class ExitPlanRecord(BaseModel):
     )
 
 
+PLAN_ATTEMPT_REASON_MAX = 200  # characters of plan_exit's own refusal text kept per attempt
+
+
+class PlanAttempt(BaseModel):
+    """One plan_exit call as the executor saw it (#386): written by code, never by a model.
+
+    Context only, like PlanContext: nothing in the order path reads it, and an order is built
+    only from the PlanLedger. `reason` is the refusal text plan_exit (tools.exit_plan or the
+    executor) constructed, cut to PLAN_ATTEMPT_REASON_MAX characters; `error` is true when the
+    call was refused as a bad request (e.g. "call get_bars first") rather than planned and
+    refused. `structure_level` is the price_levels name the executor resolved ("or_low" for
+    orb), never the model's raw price. `plan_id` is set only when a plan was made.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    setup: Literal["orb", "level"] | None
+    structure_level: str | None
+    reward_multiple: str | None = Field(description="the menu value asked for; None = default")
+    ok: bool
+    error: bool
+    reason: str | None = Field(default=None, max_length=PLAN_ATTEMPT_REASON_MAX)
+    plan_id: str | None = None
+
+
 class DecisionPacket(BaseModel):
     """The three analyst reports for one symbol plus their run records."""
 
@@ -264,6 +289,9 @@ class DecisionPacket(BaseModel):
         default_factory=list,
         description="Technical run's plans; only when that run's report validated",
     )
+    # #386: every plan_exit call of the technical run, refused or not, in order. Context only:
+    # the debate and Trader payloads do not include it, and no order path reads it.
+    plan_attempts: list[PlanAttempt] = Field(default_factory=list)
 
 
 class DebateTurn(BaseModel):

@@ -24,6 +24,12 @@ clock starts a little later). `outcome.status` says how it ended; `outcome.appro
 approval's own status even when a later error ended the decision; "not_started" means a cap
 stopped it in before_analysts, so it was never counted and no billed call was made.
 `time_budget_s` holds the plan-age limits and the ages measured against them.
+
+`plan_gate` (#297) is the pre-AI plan gate's verdict and its plan_exit attempts (without plan
+ids: its plans are thrown away). A PASS it decided has `trader.forced_pass` "no_plans", no
+analysts and no debate. `plan_attempts` (#386) are the technical analyst's own plan_exit calls,
+refused ones included, as the executor wrote them. Both are tool-written context, added
+without a schema bump (readers that ignore unknown keys are unaffected).
 """
 from __future__ import annotations
 
@@ -38,7 +44,8 @@ from journal.orders import APPROVED
 from tools.atomic_write import atomic_write_text
 
 log = logging.getLogger(__name__)
-SCHEMA = 1  # bump on any change to the record's shape: UI-4 checks it
+SCHEMA = 1  # bump when a field is removed, renamed or retyped (UI-4 checks it); an added field
+# (plan_attempts, plan_gate: #386, #297) keeps it, since the readers ignore unknown keys
 RUN_ID = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 # an agent run without its free-text `reason` (it can hold an error message): reason_code stays
 RUN_EXCLUDE: dict[str, Any] = {"reason": True, "retries": {"__all__": {"reason"}}}
@@ -111,7 +118,8 @@ def _proposal(result: Any) -> dict | None:
 def build_record(*, run_id: str, symbol: str, checked_at: datetime,
                  coverage: dict | None, packet: Any = None, debate: Any = None,
                  trader: Any = None, result: Any = None,
-                 error: BaseException | None = None, started: bool = True) -> dict:
+                 error: BaseException | None = None, started: bool = True,
+                 plan_gate: Any = None) -> dict:
     """The record as written: JSON types only (pydantic's mode="json")."""
     skipped = error is not None and type(error).__name__ == "SymbolSkipped"
     analysts: dict[str, Any] = {}
@@ -144,6 +152,11 @@ def build_record(*, run_id: str, symbol: str, checked_at: datetime,
         "packet_ok": packet.all_ok if packet is not None else None,
         "exit_plans": ([p.model_dump(mode="json") for p in packet.exit_plans]
                        if packet is not None else []),
+        # #386: the technical run's plan_exit calls, refused ones included (code-written)
+        "plan_attempts": ([a.model_dump(mode="json") for a in packet.plan_attempts]
+                          if packet is not None else []),
+        # #297: the pre-AI plan gate (None when it did not run: a skip, an early stop)
+        "plan_gate": plan_gate.to_record() if plan_gate is not None else None,
         "debate": debate_out,
         "trader": trader_out,
         "proposal": _proposal(result),

@@ -25,6 +25,7 @@ from agents.schemas import (
     Evidence,
     ExitPlanRecord,
     IterationRecord,
+    PlanAttempt,
     ReasonCode,
     RetryRecord,
     UsageRecord,
@@ -68,6 +69,9 @@ class AnalystRun:
     exit_plans: list[ExitPlanRecord] = field(default_factory=list)
     reason_code: ReasonCode | None = None  # None when ok (issue #52)
     retries: list[RetryRecord] = field(default_factory=list)  # rejected attempts (#87)
+    # #386: every plan_exit call the session recorded, ok or not, kept whether or not the run
+    # validated (tool facts, not model text). Context only: never a source of plans.
+    plan_attempts: list[PlanAttempt] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------
@@ -442,6 +446,7 @@ def run_analyst(
         return AnalystRun(
             report=report, ok=ok, reason=reason, calls=list(calls), duration_ms=ms,
             exit_plans=plans, reason_code=None if ok else code, retries=list(retries),
+            plan_attempts=list(getattr(session, "plan_attempts", [])),
         )
 
     try:
