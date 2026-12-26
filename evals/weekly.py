@@ -34,6 +34,7 @@ from evals import benchmarks
 from evals.barcache import DEFAULT_CACHE, NY, BarCache
 from evals.baseline import MAX_DECISIONS, PER_CYCLE, cycle_scans
 from evals.baseline import report as b0_report
+from evals.classify import is_pre_ai, technical_ok
 from evals.costs import Costs, FeeSchedule, load_costs, load_fees
 from evals.source import REPO, EvalsError, Source, aware, dec, load, to_json, write_text
 from evals.stats import ledger_stats
@@ -129,12 +130,17 @@ def record_usage(record: Mapping[str, Any] | None) -> dict[str, dict[str, int]]:
 # ---- 1. activity ---------------------------------------------------------------------
 
 def decisions(entries: Iterable[dict], records: Mapping[str, dict]) -> list[dict]:
-    """One row per decision the agents journaled (by run_id), by its first entry's time."""
+    """One row per decision the agents journaled (by run_id), by its first entry's time. A
+    PASS the plan gate decided before the AI (#297, `pre_ai: true`) is not a decision (rule
+    6): see pre_ai_passes."""
     rows: dict[str, dict] = {}
+    entries = list(entries)
+    pre = pre_ai_runs(entries, records)
     for e in entries:
         rid, when = e.get("run_id"), aware(e.get("checked_at"))
         day = when.astimezone(NY).date() if when else None
-        if e.get("status") not in DECISIONS or not isinstance(rid, str) or day is None:
+        if e.get("status") not in DECISIONS or not isinstance(rid, str) or day is None \
+                or rid in pre:
             continue
         row = rows.setdefault(rid, {"run_id": rid, "day": day, "at": when,
                                     "symbol": e.get("symbol"),
@@ -150,11 +156,27 @@ def decisions(entries: Iterable[dict], records: Mapping[str, dict]) -> list[dict
     return sorted(rows.values(), key=lambda r: (r["at"], r["run_id"]))
 
 
+def pre_ai_runs(entries: Iterable[dict], records: Mapping[str, dict]) -> dict[str, date]:
+    """run_id -> New York day of each PASS the plan gate decided before the AI (#297)."""
+    by_run: dict[str, list[dict]] = {}
+    for e in entries:
+        if e.get("status") == "pass" and isinstance(e.get("run_id"), str):
+            by_run.setdefault(e["run_id"], []).append(e)
+    out = {}
+    for rid, es in by_run.items():
+        day = next((d for d in (ny_day(e.get("checked_at")) for e in es) if d), None)
+        if day is not None and is_pre_ai(es, records.get(rid)):
+            out[rid] = day
+    return out
+
+
 def tool_settled(record: Mapping[str, Any] | None) -> bool | None:
     """Whether the tools alone settled the decision (#297): no valid plan, or every plan
     extended or unknown (trader.md's mandatory PASS). None without a record."""
     if not isinstance(record, Mapping):
         return None
+    if technical_ok(record) is False:
+        return False  # an empty ledger from a technical run that did not finish
     plans = record.get("exit_plans")
     if not isinstance(plans, list) or not plans:
         return True
@@ -444,7 +466,9 @@ def report(entries: list[dict], records: Mapping[str, dict], ledger: Ledger,
     blk = blocks(entries, trading)
     out: dict[str, Any] = {
         "week": {"start": start, "end": week_ending},
-        "activity": activity(entries, decided, ledger, days, start, week_ending),
+        "activity": {**activity(entries, decided, ledger, days, start, week_ending),
+                     "pre_ai": sum(1 for d in pre_ai_runs(entries, records).values()
+                                   if start <= d <= week_ending)},
         "week_trades": [r for r in ledger.closed
                         if isinstance(r.get("day"), date) and start <= r["day"] <= week_ending],
         "blocks": blk, "subsets": {}, "missing": set()}
@@ -529,7 +553,8 @@ def render(rep: Mapping[str, Any]) -> str:
         ["days a cap bound", ", ".join(str(d) for d in a["cap_days"]) or "none"],
         ["decisions", a["decisions"]], ["BUY", a["buy"]], ["PASS", a["pass"]],
         ["forced PASS", a["forced_pass"]],
-        ["settled by tools before any model (#297)",
+        ["no plan before the AI (#297, not decisions)", a.get("pre_ai", 0)],
+        ["settled by the tools after the AI ran (#297)",
          f"{a['tool_settled']} ({a['tool_settled_tokens']} tokens)"],
         ["tokens (cap per day)", f"{a['tokens']} (max day {a['tokens_max_day']} of "
                                  f"{a['token_cap']})"],

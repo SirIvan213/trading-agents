@@ -372,6 +372,25 @@ def test_the_command_writes_both_files_and_exits_3_while_bars_are_missing(tmp_pa
     assert data["costs"]["months"][0]["live_pnl"] is not None
 
 
+def test_a_pre_ai_pass_is_not_a_decision_and_has_its_own_line(tmp_path, capsys):
+    pre = {"status": "pass", "run_id": "q" * 16, "symbol": "CCC", "forced_pass": "no_plans",
+           "pre_ai": True, "checked_at": (DAY - timedelta(minutes=3)).isoformat()}
+    path, _ = week_copy(tmp_path, extra=[pre])
+    out = tmp_path / "out"
+    wk.main(["--journal", str(path), "--config", str(EXAMPLE), "--cache",
+             str(tmp_path / "cache"), "--out", str(out)])
+    capsys.readouterr()
+    data = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    assert data["activity"]["pre_ai"] == 1 and data["activity"]["decisions"] == 2
+    text = (out / "report.md").read_text(encoding="utf-8")
+    assert "| no plan before the AI (#297, not decisions) | 1 |" in text
+
+
+def test_a_failed_technical_run_is_not_settled_by_the_tools():
+    assert wk.tool_settled({"exit_plans": [],
+                            "analysts": {"technical": {"run": {"ok": False}}}}) is False
+
+
 def test_a_drawdown_of_500_is_flagged(tmp_path, capsys):
     losers = []
     for i in range(3):

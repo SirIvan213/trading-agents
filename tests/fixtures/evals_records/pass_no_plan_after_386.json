@@ -1,0 +1,199 @@
+{
+  "schema": 1,
+  "run_id": "0000000000000a02",
+  "symbol": "BBB",
+  "checked_at": "2026-12-29T10:29:02-05:00",
+  "coverage": {
+    "covered": true,
+    "reason": null,
+    "last_item_202": "2026-11-05",
+    "fetch_failed": false
+  },
+  "analysts": {
+    "fundamentals": {
+      "report": {
+        "agent": "fundamentals",
+        "symbol": "BBB",
+        "stance": "neutral",
+        "confidence": 0.5,
+        "evidence": [],
+        "catalysts": []
+      },
+      "run": {
+        "agent": "fundamentals",
+        "requested_model": "model-x",
+        "effort": "high",
+        "ok": true,
+        "reason_code": null,
+        "duration_ms": 1000,
+        "calls": [
+          {
+            "usage": {
+              "input_tokens": 100,
+              "output_tokens": 10,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            }
+          }
+        ],
+        "retries": []
+      }
+    },
+    "sentiment": {
+      "report": {
+        "agent": "sentiment",
+        "symbol": "BBB",
+        "stance": "neutral",
+        "confidence": 0.5,
+        "evidence": [],
+        "catalysts": []
+      },
+      "run": {
+        "agent": "sentiment",
+        "requested_model": "model-x",
+        "effort": "high",
+        "ok": true,
+        "reason_code": null,
+        "duration_ms": 1000,
+        "calls": [
+          {
+            "usage": {
+              "input_tokens": 100,
+              "output_tokens": 10,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            }
+          }
+        ],
+        "retries": []
+      }
+    },
+    "technical": {
+      "report": {
+        "agent": "technical",
+        "symbol": "BBB",
+        "stance": "neutral",
+        "confidence": 0.5,
+        "evidence": [],
+        "catalysts": []
+      },
+      "run": {
+        "agent": "technical",
+        "requested_model": "model-x",
+        "effort": "high",
+        "ok": true,
+        "reason_code": null,
+        "duration_ms": 1000,
+        "calls": [
+          {
+            "usage": {
+              "input_tokens": 100,
+              "output_tokens": 10,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            }
+          }
+        ],
+        "retries": []
+      }
+    }
+  },
+  "packet_ok": true,
+  "exit_plans": [],
+  "debate": {
+    "symbol": "BBB",
+    "as_of": "2026-12-29T10:29:03-05:00",
+    "rounds_planned": 2,
+    "rounds_run": 1,
+    "turns": [],
+    "stopped_early": true,
+    "fatal": true,
+    "requested_same_model": true,
+    "same_model": true,
+    "final_bull": null,
+    "final_bear": null,
+    "all_ok": true,
+    "skipped": false,
+    "skip_reason": null
+  },
+  "trader": {
+    "symbol": "BBB",
+    "action": "PASS",
+    "plan_id": null,
+    "confidence": 0.0,
+    "reasoning": "synthetic",
+    "ok": true,
+    "forced_pass": "fatal_bear",
+    "run": null
+  },
+  "proposal": null,
+  "outcome": {
+    "status": "pass",
+    "record_error": false,
+    "approval": null,
+    "sent": null
+  },
+  "timings_ms": {
+    "analysts": 1000,
+    "debate": 1000,
+    "trader": 0
+  },
+  "time_budget_s": {
+    "max_plan_age_s": 300
+  },
+  "error": null,
+  "plan_attempts": [
+    {
+      "setup": "orb",
+      "structure_level": "or_low",
+      "reward_multiple": null,
+      "ok": false,
+      "error": false,
+      "reason": "entry must be above structure (long only)",
+      "plan_id": null
+    },
+    {
+      "setup": "level",
+      "structure_level": "vwap",
+      "reward_multiple": null,
+      "ok": false,
+      "error": false,
+      "reason": "entry must be above structure (long only)",
+      "plan_id": null
+    }
+  ],
+  "plan_gate": {
+    "status": "plans",
+    "reason": "plan_exit made a plan",
+    "checked_at": "2026-12-29T10:29:02-05:00",
+    "attempts": [
+      {
+        "setup": "orb",
+        "structure_level": "or_low",
+        "reward_multiple": null,
+        "ok": false,
+        "error": false,
+        "reason": "entry must be above structure (long only)",
+        "plan_id": null
+      },
+      {
+        "setup": "level",
+        "structure_level": "session_low",
+        "reward_multiple": null,
+        "ok": true,
+        "error": false,
+        "reason": null,
+        "plan_id": null
+      },
+      {
+        "setup": "level",
+        "structure_level": "vwap",
+        "reward_multiple": null,
+        "ok": false,
+        "error": false,
+        "reason": "entry must be above structure (long only)",
+        "plan_id": null
+      }
+    ]
+  }
+}

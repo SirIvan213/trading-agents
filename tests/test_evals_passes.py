@@ -64,7 +64,7 @@ def record(rid, action="PASS", plans=(), pid=None, forced: str | None = None,
     """A decision record shaped like pipeline/records.py's: forced_pass is the Trader's
     reason code ("fatal_bear", "analyst_failed", "no_plans") or None."""
     return {"run_id": rid, "symbol": "AAA", "checked_at": (start or ny("10:00")).isoformat(),
-            "exit_plans": list(plans),
+            "exit_plans": list(plans), "analysts": {"technical": {"run": {"ok": True}}},
             "timings_ms": dict(zip(ps.TIMINGS, timings, strict=True)),
             "debate": {"fatal": fatal_debate},
             "trader": {"action": action, "plan_id": pid, "forced_pass": forced}}
@@ -139,7 +139,7 @@ def test_groups_and_fates_from_the_real_entry_shapes():
     assert {k: rows[k]["group"] for k in ("fatal", "failed", "noplans", "chosen",
                                           "norecord")} == {
         "fatal": "PASS: fatal Bear", "failed": "PASS: forced (other)",
-        "noplans": "PASS: forced (other)", "chosen": "PASS",
+        "noplans": "PASS: no plan (tools)", "chosen": "PASS",
         "norecord": "PASS: fatal Bear"}  # the journal's code when there is no record
     assert rows["norecord"]["no_plan"] == "no record" and not rows["norecord"]["has_record"]
     assert rows["lost"]["no_plan"] == "the chosen plan is not in the record's ledger"
