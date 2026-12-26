@@ -185,7 +185,8 @@ def _pick_concept(candidates: list[tuple[str, dict]]) -> tuple[str | None, dict]
 
 
 def _derive_q4(
-    quarterly: dict, long_rows: list[dict], metric: str, notes: list[str]
+    quarterly: dict, long_rows: list[dict], metric: str, notes: list[str],
+    blocked: list[dict] | None = None,
 ) -> dict:
     """Return {(start, end): derived Q4 record} = full year - 9-month YTD.
 
@@ -244,6 +245,12 @@ def _derive_q4(
             ):
                 recast_10k = True
         if len(fy_vals) > 1 or recast_10k:
+            if blocked is not None:
+                # Not emitted, but a returned-window check may still need its /A flag.
+                blocked.append({
+                    "start": q4_start, "end": fy_end, "amended": fy["amended"],
+                    "last_filed": fy["last_filed"],
+                })
             notes.append(
                 f"Q4 not derived for {metric} ending {fy_end.isoformat()}: full-year figures "
                 "were recast; 9-month and full-year values may be on different bases"
@@ -305,7 +312,9 @@ def _duration_series(
                 ) if e
             ]
             dnotes: list[str] = []
-            grouped.update(_derive_q4(grouped, long_rows, metric, dnotes))
+            dblocked: list[dict] = []
+            grouped.update(_derive_q4(grouped, long_rows, metric, dnotes, dblocked))
+            stats.setdefault("blocked_q4", []).extend(dblocked)
             stats.setdefault("derive_notes", {})[(metric, concept)] = dnotes
         candidates.append((concept, grouped))
     return _pick_concept(candidates)
@@ -424,6 +433,32 @@ def earnings_facts(companyfacts: dict, as_of: date, quarters: int = 4) -> dict:
     if not periods:
         return {"ok": False, "reason": f"no quarterly data filed on or before {as_of.isoformat()}"}
 
+    # A blocked derived Q4 has no row, but its /A full-year source still belongs to the
+    # returned window when that Q4 would sort among the returned quarters.
+    blocked: dict = {}
+    for b in stats.get("blocked_q4", []):
+        key = (b["start"], b["end"])
+        prev = blocked.get(key)
+        blocked[key] = {
+            "amended": b["amended"] or (prev["amended"] if prev else False),
+            "last_filed": max(b["last_filed"], prev["last_filed"]) if prev else b["last_filed"],
+        }
+    window_extra = {k: v for k, v in blocked.items() if k not in periods}
+
+    def last_filed_of(k: tuple[date, date]) -> date:
+        if k in periods:
+            return max(s[k]["last_filed"] for s in series.values() if k in s)
+        return window_extra[k]["last_filed"]
+
+    window = sorted(
+        set(periods) | set(window_extra),
+        key=lambda k: (k[1], last_filed_of(k), k[0]),
+        reverse=True,
+    )
+    blocked_amended_any = any(
+        blocked[k]["amended"] for k in window[:quarters] if k in blocked
+    )
+
     amended_any = False
     recast_any = False
     first_info: list[tuple[date, str]] = []  # (first_filed, form) per returned row
@@ -507,7 +542,7 @@ def earnings_facts(companyfacts: dict, as_of: date, quarters: int = 4) -> dict:
             date.fromisoformat(inst["first_filed"]), as_of
         ):
             catalysts.add("recent_10k")
-    if amended_any:
+    if amended_any or blocked_amended_any:
         catalysts.add("restatement")
     if recast_any:
         catalysts.add("recast_comparative")
